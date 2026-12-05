@@ -48,7 +48,7 @@
 │   ~/.codex/AGENTS.md                                          │
 │   ~/.config/opencode/AGENTS.md                                │
 │   ~/.codeium/windsurf/memories/global_rules.md                │
-│   ~/.antigravity/rules/global_rules.md                        │
+│   ~/.gemini/config/rules/hippocampus.md                       │
 │   ~/.copilot/instructions/hippocampus.instructions.md         │
 │   ~/.zcode/AGENTS.md                                          │
 │   ~/.config/zed/AGENTS.md                                     │

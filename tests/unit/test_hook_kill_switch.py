@@ -11,6 +11,8 @@ CASES = {
     "post-compaction": "{}",
     "cursor-session-start": "{}",
     "cursor-before-submit": '{"continue": true}',
+    "antigravity-session-start": "{}",
+    "antigravity-pre-invocation": "{}",
 }
 
 

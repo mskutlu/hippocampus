@@ -62,16 +62,25 @@ def test_install_creates_scripts_and_registers_hooks(tmp_path, monkeypatch):
     assert "PreToolUse" in claude_hooks and "Stop" in claude_hooks  # a2a guard
     submit_cmds = [h["command"] for e in claude_hooks["UserPromptSubmit"] for h in e["hooks"]]
     assert len(submit_cmds) == 2 and any("a2a-guard.sh prompt" in c for c in submit_cmds)  # busy marker beside the context hook
-    assert "PreToolUse" not in hooks_obj and "PreToolUse" not in json.loads(
-        (fake_home / ".gemini" / "antigravity" / "settings.json").read_text()
-    ).get("hooks", {})
+    assert "PreToolUse" not in hooks_obj
 
-    # Antigravity check — no PostCompaction.
-    antigravity_cfg = json.loads((fake_home / ".gemini" / "antigravity" / "settings.json").read_text())
-    antigravity_hooks = antigravity_cfg.get("hooks", {})
+    # Antigravity check — ~/.gemini/config/hooks.json named hook with flat
+    # SessionStart + PreInvocation handler arrays (no matcher/nested hooks).
+    antigravity_cfg = json.loads((fake_home / ".gemini" / "config" / "hooks.json").read_text())
+    antigravity_hooks = antigravity_cfg["hippocampus"]
     assert "SessionStart" in antigravity_hooks
-    assert "UserPromptSubmit" in antigravity_hooks
+    assert "PreInvocation" in antigravity_hooks
+    assert "UserPromptSubmit" not in antigravity_hooks
     assert "PostCompaction" not in antigravity_hooks
+    assert "PreToolUse" not in antigravity_hooks
+    for evt in ("SessionStart", "PreInvocation"):
+        entries = antigravity_hooks[evt]
+        assert len(entries) == 1
+        assert entries[0]["type"] == "command"
+        assert "matcher" not in entries[0]
+        assert "hooks" not in entries[0]
+        assert "tag" not in entries[0]
+        assert "session-start.sh" in entries[0]["command"] or "pre-invocation.sh" in entries[0]["command"]
 
     # Cursor check — flat command-dict schema, camelCase events, version field.
     cursor_cfg = json.loads((fake_home / ".cursor" / "hooks.json").read_text())
@@ -109,6 +118,12 @@ def test_install_is_idempotent(tmp_path, monkeypatch):
     for evt in ("sessionStart", "beforeSubmitPrompt"):
         assert len(cursor_cfg["hooks"][evt]) == 1
 
+    # Antigravity must also be idempotent (~/.gemini/config/hooks.json).
+    ag_cfg = json.loads((fake_home / ".gemini" / "config" / "hooks.json").read_text())
+    assert list(ag_cfg.keys()) == ["hippocampus"]
+    for evt in ("SessionStart", "PreInvocation"):
+        assert len(ag_cfg["hippocampus"][evt]) == 1
+
 
 def test_uninstall_removes_only_hippocampus(tmp_path, monkeypatch):
     from hippocampus.clients import hooks
@@ -127,7 +142,26 @@ def test_uninstall_removes_only_hippocampus(tmp_path, monkeypatch):
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(json.dumps({"hooks": other_hook}))
 
+    # Seed Antigravity hooks.json with an unrelated named hook + legacy settings.json.
+    ag_cfg_path = fake_home / ".gemini" / "config" / "hooks.json"
+    ag_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    ag_cfg_path.write_text(json.dumps({"other-hook": {"SessionStart": [{"type": "command", "command": "echo ok"}]}}))
+    legacy_ag = fake_home / ".gemini" / "antigravity" / "settings.json"
+    legacy_ag.parent.mkdir(parents=True, exist_ok=True)
+    legacy_ag.write_text(json.dumps({"hooks": {
+        "SessionStart": [
+            {"matcher": "", "hooks": [{"type": "command", "command": "bash /old/hippocampus-hooks/session-start.sh antigravity", "tag": "hippocampus-v1"}]},
+            {"matcher": "", "hooks": [{"type": "command", "command": "echo keep", "tag": "not-us"}]},
+        ]
+    }}))
+
     hooks.install_all()
+    # Install strips legacy hippocampus hooks from ~/.gemini/antigravity/settings.json
+    # while keeping unrelated entries intact.
+    legacy_after_install = json.loads(legacy_ag.read_text())
+    legacy_cmds = [h["command"] for e in legacy_after_install["hooks"]["SessionStart"] for h in e["hooks"]]
+    assert legacy_cmds == ["echo keep"]
+
     hooks.uninstall_all()
 
     remaining = json.loads(cfg_path.read_text()).get("hooks", {})
@@ -136,6 +170,11 @@ def test_uninstall_removes_only_hippocampus(tmp_path, monkeypatch):
     # Hippocampus hook is gone
     all_cmds = [h["command"] for e in remaining.get("SessionStart", []) for h in e["hooks"]]
     assert not any("hippocampus" in c for c in all_cmds)
+
+    # Antigravity unrelated hook is preserved and hippocampus is removed.
+    ag_remaining = json.loads(ag_cfg_path.read_text())
+    assert "other-hook" in ag_remaining
+    assert "hippocampus" not in ag_remaining
 
 
 def test_status_reports_per_client(tmp_path, monkeypatch):
@@ -171,7 +210,8 @@ def test_status_reports_per_client(tmp_path, monkeypatch):
     assert "PostCompaction" not in claude["installed"]
 
     assert antigravity["installed"]["SessionStart"] is True
-    assert antigravity["installed"]["UserPromptSubmit"] is True
+    assert antigravity["installed"]["PreInvocation"] is True
+    assert "UserPromptSubmit" not in antigravity["installed"]
     assert "PostCompaction" not in antigravity["installed"]
 
     assert cursor["installed"]["sessionStart"] is True
@@ -244,3 +284,114 @@ def test_post_compaction_script_emits_additional_context(tmp_path, monkeypatch):
     if "hookSpecificOutput" in payload:
         assert payload["hookSpecificOutput"]["hookEventName"] == "PostCompaction"
         assert payload["hookSpecificOutput"]["additionalContext"]
+
+
+def test_antigravity_hooks_emit_inject_steps_and_dedupe_turns(tmp_path, monkeypatch):
+    """Antigravity SessionStart and PreInvocation scripts must emit the native
+    `injectSteps` schema and PreInvocation must skip repeated model invocations
+    within the same user turn."""
+    import subprocess
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    hippo_bin = repo_root / ".venv" / "bin" / "hippo"
+    if not hippo_bin.exists():
+        import pytest
+
+        pytest.skip("hippo binary not available in repo .venv")
+    monkeypatch.setenv("HIPPOCAMPUS_HIPPO_BIN", str(hippo_bin))
+
+    from hippocampus.clients import hooks
+
+    hooks.install_all()
+    start_script = fake_home / ".gemini" / "config" / "hooks" / "hippocampus-hooks" / "session-start.sh"
+    pre_script = fake_home / ".gemini" / "config" / "hooks" / "hippocampus-hooks" / "pre-invocation.sh"
+    assert start_script.exists()
+    assert pre_script.exists()
+
+    env = dict(os.environ)
+    env["HIPPOCAMPUS_HOME"] = str(tmp_path / ".hippocampus")
+    env["HIPPOCAMPUS_VAULT"] = str(tmp_path / "vault")
+    env["TMPDIR"] = str(tmp_path / "tmp")
+    (tmp_path / "tmp").mkdir()
+
+    # SessionStart emits injectSteps with nested systemMessage.systemMessage
+    conv_id = "conv-test-antigravity-1"
+    start_proc = subprocess.run(
+        ["bash", str(start_script), "antigravity"],
+        input=json.dumps({"hookEventName": "SessionStart", "conversationId": conv_id, "cwd": str(tmp_path)}),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert start_proc.returncode == 0, start_proc.stderr
+    start_payload = json.loads(start_proc.stdout)
+    assert "injectSteps" in start_payload
+    assert len(start_payload["injectSteps"]) == 1
+    msg = start_payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Hippocampus memory is ACTIVE" in msg
+
+    # PreInvocation turn 1, invocation 0 -> runs and injects
+    pre_turn1_inv0 = subprocess.run(
+        ["bash", str(pre_script), "antigravity"],
+        input=json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": conv_id,
+            "invocationNum": 0,
+            "initialNumSteps": 2,
+            "cwd": str(tmp_path),
+            "lastUserInput": "check kafka idempotency",
+        }),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert pre_turn1_inv0.returncode == 0, pre_turn1_inv0.stderr
+    p1 = json.loads(pre_turn1_inv0.stdout)
+    assert "injectSteps" in p1
+    assert "[Hippocampus]" in p1["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # PreInvocation turn 1, invocation 1 (tool loop, same prompt) -> skipped ({})
+    pre_turn1_inv1 = subprocess.run(
+        ["bash", str(pre_script), "antigravity"],
+        input=json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": conv_id,
+            "invocationNum": 1,
+            "initialNumSteps": 2,
+            "cwd": str(tmp_path),
+            "lastUserInput": "check kafka idempotency",
+        }),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert pre_turn1_inv1.returncode == 0, pre_turn1_inv1.stderr
+    assert json.loads(pre_turn1_inv1.stdout) == {}
+
+    # PreInvocation turn 2 (same prompt text, new turn: invocationNum=0, higher initialNumSteps) -> runs again
+    pre_turn2_inv0 = subprocess.run(
+        ["bash", str(pre_script), "antigravity"],
+        input=json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": conv_id,
+            "invocationNum": 0,
+            "initialNumSteps": 6,
+            "cwd": str(tmp_path),
+            "lastUserInput": "check kafka idempotency",
+        }),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert pre_turn2_inv0.returncode == 0, pre_turn2_inv0.stderr
+    p2 = json.loads(pre_turn2_inv0.stdout)
+    assert "injectSteps" in p2

@@ -467,3 +467,89 @@ def test_register_hermes_uses_yaml_mcp_servers_and_preserves_options(tmp_path, m
     data_after = yaml.safe_load(spec.mcp_config_path.read_text(encoding="utf-8"))
     assert "hippocampus" not in data_after["mcp_servers"]
     assert "existing" in data_after["mcp_servers"]
+
+
+def test_register_antigravity_uses_gemini_config_and_preserves_extras(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HIPPOCAMPUS_MCP_CMD", "/opt/fake/bin/hippocampus-mcp")
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    _reload_clients_modules()
+
+    from hippocampus.clients import mcp_config, registry
+
+    importlib.reload(registry)
+    importlib.reload(mcp_config)
+
+    spec = registry.by_name("antigravity")
+    assert spec is not None
+    assert spec.mcp_config_format == "antigravity-mcp"
+    assert spec.rules_path == fake_home / ".gemini" / "config" / "rules" / "hippocampus.md"
+    assert spec.mcp_config_path == fake_home / ".gemini" / "config" / "mcp_config.json"
+    assert "trigger: always_on" in spec.creation_header
+
+    spec.mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
+    spec.mcp_config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "existing": {"command": "npx", "args": ["other-mcp"]},
+                    "hippocampus": {
+                        "command": "/old/hippocampus-mcp",
+                        "args": [],
+                        "env": {"KEEP_ME": "1", "HIPPOCAMPUS_CLIENT": "old"},
+                        "timeoutSeconds": 60,
+                        "tools": {"recall": {"eager": True}},
+                    },
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    changed, _ = mcp_config.register(spec)
+    assert changed is True
+
+    data = json.loads(spec.mcp_config_path.read_text(encoding="utf-8"))
+    assert "existing" in data["mcpServers"]
+    entry = data["mcpServers"]["hippocampus"]
+    assert entry["command"] == "/opt/fake/bin/hippocampus-mcp"
+    assert entry["args"] == []
+    assert entry["env"] == {"KEEP_ME": "1", "HIPPOCAMPUS_CLIENT": "antigravity"}
+    assert entry["timeoutSeconds"] == 60
+    assert entry["tools"] == {"recall": {"eager": True}}
+    assert mcp_config.is_registered(spec) is True
+
+    changed_again, _ = mcp_config.register(spec)
+    assert changed_again is False
+
+    removed, _ = mcp_config.unregister(spec)
+    assert removed is True
+    data_after = json.loads(spec.mcp_config_path.read_text(encoding="utf-8"))
+    assert "hippocampus" not in data_after["mcpServers"]
+    assert "existing" in data_after["mcpServers"]
+
+
+def test_hippocampus_command_finds_sibling_venv_binary_without_path(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "venv" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_py = fake_bin / "python"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    fake_mcp = fake_bin / "hippocampus-mcp"
+    fake_mcp.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_mcp.chmod(0o755)
+
+    monkeypatch.delenv("HIPPOCAMPUS_MCP_CMD", raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    from hippocampus.clients import mcp_config
+
+    cmd = mcp_config._hippocampus_command()
+    assert cmd == {"command": str(fake_mcp), "args": []}

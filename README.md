@@ -382,7 +382,7 @@ table below either — use the MCP tools directly inside a Zed Agent session.
 | Hook | Devin | Claude Code | Cursor | Antigravity | Pi | What it does (v1.5+) |
 |---|---|---|---|---|---|---|
 | `SessionStart` / `sessionStart` / `session_start` | ✓ | ✓ | ✓ | ✓ | ✓ | Opens a Hippocampus session and injects the memory protocol **+ the live working ledger + top long-term fragments** as context. The AI sees real state from turn 0 instead of whatever the rules file happened to hold. On Cursor this uses the `sessionStart` hook's `additional_context` field — the one Cursor event that supports context injection. |
-| `UserPromptSubmit` / `beforeSubmitPrompt` / `before_agent_start` | ✓ | ✓ | ⚠︎ | ✓ | ✓ | Logs the user prompt as `kind="ask"` AND (on Devin/Claude/Antigravity/Pi) re-injects the live working block + top fragments matching the prompt. **Cursor caveat:** its `beforeSubmitPrompt` output schema is `{continue, user_message}` only and cannot inject context, so on Cursor this hook is side-effect-only (logs the ask + runs autoremember). Per-turn memory in Cursor surfaces via the always-on `~/.cursor/rules/hippocampus.mdc` rule and the MCP `recall` tool instead. |
+| `UserPromptSubmit` / `PreInvocation` / `beforeSubmitPrompt` / `before_agent_start` | ✓ | ✓ | ⚠︎ | ✓ | ✓ | Logs the user prompt as `kind="ask"` AND (on Devin/Claude/Antigravity/Pi) re-injects the live working block + top fragments matching the prompt. On Antigravity (`agy`, App, IDE), hooks live in `~/.gemini/config/hooks.json` (`SessionStart` + `PreInvocation`) and return `injectSteps`; `PreInvocation` deduplicates repeated model calls within a tool-call loop so it runs once per user turn. **Cursor caveat:** its `beforeSubmitPrompt` output schema is `{continue, user_message}` only and cannot inject context, so on Cursor this hook is side-effect-only (logs the ask + runs autoremember). Per-turn memory in Cursor surfaces via the always-on `~/.cursor/rules/hippocampus.mdc` rule and the MCP `recall` tool instead. |
 | `PostCompaction` | ✓ | — | — | — | — | Devin-only. Runs `hippo inject` to refresh the rules file, then injects the live context as `additionalContext`. Claude Code's `PostCompact` event doesn't accept `additionalContext` yet (community issues open); coverage on Claude Code comes from `UserPromptSubmit` instead. Cursor's `preCompact` is observational only; coverage comes from the always-on rule + next `sessionStart`. Pi's auto-compaction goes through the same `before_agent_start` re-injection on the very next turn. |
 
 Pi's hooks are not shell scripts — they live inside the bundled TypeScript extension installed by `hippo register`. Running `hippo install-hooks` after that is harmless (it only touches Devin, Claude Code, Cursor, and Antigravity).
@@ -750,7 +750,7 @@ OK  embeddings: N/N covered (model=…, dim=…)      # only if [semantic] insta
 OK  hooks/devin       SessionStart:ok UserPromptSubmit:ok PostCompaction:ok  # only if you ran hippo install-hooks
 OK  hooks/claude-code SessionStart:ok UserPromptSubmit:ok
 OK  hooks/cursor      sessionStart:ok beforeSubmitPrompt:ok
-OK  hooks/antigravity SessionStart:ok UserPromptSubmit:ok
+OK  hooks/antigravity SessionStart:ok PreInvocation:ok
 OK  hooks/pi          session_start:ok before_agent_start:ok session_shutdown:ok  # via the bundled extension
 ```
 
@@ -899,7 +899,7 @@ Browse `hippo --help` and `hippo <subcommand> --help` for the full surface.
 │   ~/.codex/AGENTS.md                                         │
 │   ~/.config/opencode/AGENTS.md                               │
 │   ~/.codeium/windsurf/memories/global_rules.md               │
-│   ~/.antigravity/rules/global_rules.md                       │
+│   ~/.gemini/config/rules/hippocampus.md                      │
 │   ~/.copilot/instructions/hippocampus.instructions.md        │
 │   ~/.zcode/AGENTS.md                                         │
 │   ~/.config/zed/AGENTS.md                                    │

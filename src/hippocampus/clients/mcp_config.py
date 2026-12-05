@@ -41,9 +41,21 @@ def _hippocampus_command() -> dict[str, Any]:
     if cmd:
         return {"command": cmd, "args": []}
 
-    # Fallback: run via uv from the source checkout.
+    # Check the active interpreter's bin dir (e.g. repo .venv/bin) and
+    # ~/.local/bin before falling back to `uv run`, since non-login shells
+    # (launchd, GUI apps) often lack ~/.local/bin on PATH.
+    for candidate in (
+        Path(sys.executable).parent / "hippocampus-mcp",
+        Path.home() / ".local" / "bin" / "hippocampus-mcp",
+    ):
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            return {"command": str(candidate), "args": []}
+
+    # Fallback: run via uv from the source checkout (only if running editable).
     here = Path(__file__).resolve().parents[3]
-    return {"command": "uv", "args": ["run", "--project", str(here), "hippocampus-mcp"]}
+    if (here / "pyproject.toml").exists():
+        return {"command": "uv", "args": ["run", "--project", str(here), "hippocampus-mcp"]}
+    return {"command": "hippocampus-mcp", "args": []}
 
 
 def _backup(path: Path) -> Path:
@@ -197,7 +209,7 @@ def _server_bucket(data: dict, fmt: str) -> dict[str, Any] | None:
     if fmt == "zed-json":
         data.setdefault("context_servers", {})
         return data["context_servers"]
-    if fmt in ("devin-json", "claude-json", "windsurf-mcp", "cursor-mcp-json"):
+    if fmt in ("devin-json", "claude-json", "windsurf-mcp", "cursor-mcp-json", "antigravity-mcp"):
         data.setdefault("mcpServers", {})
         return data["mcpServers"]
     return None
@@ -451,10 +463,12 @@ def register(spec: ClientSpec) -> tuple[bool, str]:
         }
 
     existing = bucket.get(MCP_ENTRY_NAME)
-    if fmt in ("zcode-json", "zed-json") and isinstance(existing, dict):
-        # Preserve user-set extras (e.g. per-tool approval_mode, or Zed's
-        # per-tool `tools` permission overrides) on re-register.
-        new_entry = {**existing, **new_entry}
+    if fmt in ("zcode-json", "zed-json", "antigravity-mcp") and isinstance(existing, dict):
+        # Preserve user-set extras (e.g. per-tool approval_mode, Zed's
+        # per-tool `tools` permission overrides, or Antigravity's `tools`,
+        # `timeoutSeconds`, `disabled`, and custom env vars) on re-register.
+        prior_env = existing.get("env") if isinstance(existing.get("env"), dict) else {}
+        new_entry = {**existing, **new_entry, "env": {**prior_env, **new_entry["env"]}}
     if existing == new_entry and not legacy_changed:
         return False, f"{spec.name}: already registered at {path}"
     bucket[MCP_ENTRY_NAME] = new_entry

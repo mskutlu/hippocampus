@@ -33,11 +33,16 @@ def _hippo_bin() -> str:
     found = shutil.which("hippo")
     if found:
         return found
-    # Fallback: absolute path under the repo checkout's venv
+    # Check active venv bin dir and ~/.local/bin (non-login shells like launchd
+    # often lack ~/.local/bin on PATH).
     repo = Path(__file__).resolve().parents[3]
-    candidate = repo / ".venv" / "bin" / "hippo"
-    if candidate.exists():
-        return str(candidate)
+    for candidate in (
+        Path(sys.executable).parent / "hippo",
+        Path.home() / ".local" / "bin" / "hippo",
+        repo / ".venv" / "bin" / "hippo",
+    ):
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            return str(candidate)
     return "hippo"
 
 
@@ -56,7 +61,7 @@ def _install_dir_for(client: str) -> Path:
     """
     home = Path.home()
     if client == "antigravity":
-        return home / ".gemini" / "antigravity" / "hooks" / HOOKS_DIRNAME
+        return home / ".gemini" / "config" / "hooks" / HOOKS_DIRNAME
     if client == "cursor":
         return home / ".cursor" / "hooks" / HOOKS_DIRNAME
     return home / ".config" / "devin" / HOOKS_DIRNAME / client
@@ -307,28 +312,97 @@ def install_for_claude_code() -> dict[str, Any]:
     return {"client": client, "config": str(cfg_path), "scripts": [str(start_path), str(submit_path), str(guard_path)]}
 
 
-def install_for_antigravity() -> dict[str, Any]:
-    """Install hooks into ~/.gemini/antigravity/settings.json.
+ANTIGRAVITY_HOOK_NAME = "hippocampus"
 
-    Antigravity gets SessionStart + UserPromptSubmit.
+
+def _antigravity_hooks_path() -> Path:
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def _build_antigravity_entry(client: str, start_path: Path, pre_inv_path: Path) -> dict[str, Any]:
+    """Build a named hook entry for Antigravity's ~/.gemini/config/hooks.json.
+
+    Antigravity's schema maps top-level hook names to flat arrays of handler
+    objects (`{type, command, timeout}`) for SessionStart and PreInvocation.
+    """
+    return {
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": f"bash {start_path} {client}",
+                "timeout": 10,
+            }
+        ],
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": f"bash {pre_inv_path} {client}",
+                "timeout": 30,
+            }
+        ],
+    }
+
+
+def _antigravity_handler_is_ours(handler: Any) -> bool:
+    return isinstance(handler, dict) and HOOKS_DIRNAME in str(handler.get("command", ""))
+
+
+def _antigravity_hook_block_is_ours(name: str, spec: Any) -> bool:
+    if name == ANTIGRAVITY_HOOK_NAME:
+        return True
+    if not isinstance(spec, dict):
+        return False
+    for handlers in spec.values():
+        if isinstance(handlers, list) and any(_antigravity_handler_is_ours(h) for h in handlers):
+            return True
+    return False
+
+
+def _strip_legacy_antigravity_settings() -> None:
+    """Remove old Claude-format hippocampus hooks from legacy Antigravity settings.json files."""
+    for legacy_path in (
+        Path.home() / ".gemini" / "antigravity" / "settings.json",
+        Path.home() / ".gemini" / "antigravity-ide" / "settings.json",
+    ):
+        if not legacy_path.exists():
+            continue
+        cfg = _load_json(legacy_path)
+        existing_hooks = cfg.get("hooks")
+        if not isinstance(existing_hooks, dict):
+            continue
+        cleaned = _strip_hooks(existing_hooks)
+        if cleaned == existing_hooks:
+            continue
+        _backup(legacy_path)
+        if cleaned:
+            cfg["hooks"] = cleaned
+        else:
+            cfg.pop("hooks", None)
+        _write_json(legacy_path, cfg)
+
+
+def install_for_antigravity() -> dict[str, Any]:
+    """Install hooks into ~/.gemini/config/hooks.json.
+
+    Antigravity (CLI `agy`, App, and IDE) reads global lifecycle hooks from
+    `~/.gemini/config/hooks.json` as top-level named hook specs with flat
+    `SessionStart` and `PreInvocation` handler arrays.
     """
     client = "antigravity"
     hooks_dir = _install_dir_for(client)
-    start_path = _render_script("session-start", client, hooks_dir / "session-start.sh")
-    submit_path = _render_script("user-prompt-submit", client, hooks_dir / "user-prompt-submit.sh")
+    start_path = _render_script("antigravity-session-start", client, hooks_dir / "session-start.sh")
+    pre_inv_path = _render_script("antigravity-pre-invocation", client, hooks_dir / "pre-invocation.sh")
 
-    cfg_path = Path.home() / ".gemini" / "antigravity" / "settings.json"
+    cfg_path = _antigravity_hooks_path()
     _backup(cfg_path)
     cfg = _load_json(cfg_path)
-    cfg["hooks"] = _merge_hooks(
-        cfg.get("hooks", {}),
-        _build_claude_format_entries(client, start_path, submit_path),
-    )
+    cfg[ANTIGRAVITY_HOOK_NAME] = _build_antigravity_entry(client, start_path, pre_inv_path)
     _write_json(cfg_path, cfg)
+    _strip_legacy_antigravity_settings()
     return {
         "client": client,
         "config": str(cfg_path),
-        "scripts": [str(start_path), str(submit_path)],
+        "scripts": [str(start_path), str(pre_inv_path)],
     }
 
 
@@ -373,7 +447,6 @@ def uninstall_all() -> list[dict[str, Any]]:
     for cfg_path in (
         Path.home() / ".config" / "devin" / "config.json",
         Path.home() / ".claude" / "settings.json",
-        Path.home() / ".gemini" / "antigravity" / "settings.json",
     ):
         if not cfg_path.exists():
             results.append({"config": str(cfg_path), "status": "missing"})
@@ -383,6 +456,18 @@ def uninstall_all() -> list[dict[str, Any]]:
         cfg["hooks"] = _strip_hooks(cfg.get("hooks", {}))
         _write_json(cfg_path, cfg)
         results.append({"config": str(cfg_path), "status": "stripped"})
+
+    # Antigravity uses named top-level hooks in ~/.gemini/config/hooks.json.
+    ag_cfg = _antigravity_hooks_path()
+    if not ag_cfg.exists():
+        results.append({"config": str(ag_cfg), "status": "missing"})
+    else:
+        _backup(ag_cfg)
+        cfg = _load_json(ag_cfg)
+        cleaned = {k: v for k, v in cfg.items() if not _antigravity_hook_block_is_ours(k, v)}
+        _write_json(ag_cfg, cleaned)
+        results.append({"config": str(ag_cfg), "status": "stripped"})
+    _strip_legacy_antigravity_settings()
 
     # Cursor uses its own flat schema — strip with the Cursor-aware helper.
     cursor_cfg = Path.home() / ".cursor" / "hooks.json"
@@ -419,11 +504,6 @@ def status() -> list[dict[str, Any]]:
             Path.home() / ".claude" / "settings.json",
             ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"),
         ),
-        (
-            "antigravity",
-            Path.home() / ".gemini" / "antigravity" / "settings.json",
-            ("SessionStart", "UserPromptSubmit"),
-        ),
     ):
         data = _load_json(cfg_path) if cfg_path.exists() else {}
         events = (data.get("hooks") or {})
@@ -432,6 +512,23 @@ def status() -> list[dict[str, Any]]:
             for ev in expected_events
         }
         reports.append({"client": client, "config": str(cfg_path), "installed": installed})
+
+    # Antigravity — named hooks in ~/.gemini/config/hooks.json with flat
+    # SessionStart and PreInvocation handler arrays.
+    ag_cfg = _antigravity_hooks_path()
+    ag_data = _load_json(ag_cfg) if ag_cfg.exists() else {}
+    ag_installed: dict[str, bool] = {}
+    for ev in ("SessionStart", "PreInvocation"):
+        found = False
+        for name, spec in ag_data.items():
+            if not isinstance(spec, dict) or spec.get("enabled") is False:
+                continue
+            handlers = spec.get(ev)
+            if isinstance(handlers, list) and any(_antigravity_handler_is_ours(h) for h in handlers):
+                found = True
+                break
+        ag_installed[ev] = found
+    reports.append({"client": "antigravity", "config": str(ag_cfg), "installed": ag_installed})
 
     # Cursor — flat command-dict schema; only sessionStart can inject context,
     # beforeSubmitPrompt is side-effect-only. No PostCompaction equivalent.

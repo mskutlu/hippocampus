@@ -25,7 +25,7 @@ class ClientSpec:
     rules_path: Path                # file receiving the injection block
     creation_header: str            # header used when creating a fresh rules file
     mcp_config_path: Path | None    # where to register the MCP server (optional)
-    mcp_config_format: str          # 'devin-json' | 'claude-json' | 'windsurf-mcp' | 'opencode-json' | 'vscode-mcp-json' | 'cursor-mcp-json' | 'codex-toml' | 'pi-extension' | 'zcode-json' | 'zed-json' | 'hermes-yaml'
+    mcp_config_format: str          # 'devin-json' | 'claude-json' | 'windsurf-mcp' | 'antigravity-mcp' | 'opencode-json' | 'vscode-mcp-json' | 'cursor-mcp-json' | 'codex-toml' | 'pi-extension' | 'zcode-json' | 'zed-json' | 'hermes-yaml'
     rules_working_block: bool = True  # False: shared file, hooks carry it
 
     @property
@@ -86,6 +86,20 @@ description: Always-on long-term and working memory injected by Hippocampus for 
 This file is managed by Hippocampus. The marker blocks below are regenerated automatically.
 """
 
+# Antigravity (CLI `agy`, App, and IDE) loads modular global rules from
+# ~/.gemini/config/rules/*.md. Every file in rules/ must declare YAML
+# frontmatter with a valid `trigger` (`always_on` keeps it active across all
+# conversations without colliding with user-owned ~/.gemini/GEMINI.md).
+_ANTIGRAVITY_HEADER = """---
+trigger: always_on
+description: Always-on long-term and working memory injected by Hippocampus for Antigravity.
+---
+
+# Hippocampus Memory for Antigravity
+
+This file is managed by Hippocampus. The marker blocks below are regenerated automatically.
+"""
+
 CLIENTS: list[ClientSpec] = [
     ClientSpec(
         name="devin",
@@ -123,10 +137,10 @@ CLIENTS: list[ClientSpec] = [
     ClientSpec(
         name="antigravity",
         label="Antigravity",
-        rules_path=HOME / ".antigravity" / "rules" / "global_rules.md",
-        creation_header="# Antigravity Global Rules",
-        mcp_config_path=HOME / ".antigravity" / "mcp_config.json",
-        mcp_config_format="windsurf-mcp",
+        rules_path=HOME / ".gemini" / "config" / "rules" / "hippocampus.md",
+        creation_header=_ANTIGRAVITY_HEADER,
+        mcp_config_path=HOME / ".gemini" / "config" / "mcp_config.json",
+        mcp_config_format="antigravity-mcp",
     ),
     ClientSpec(
         name="vscode-copilot",
