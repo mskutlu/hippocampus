@@ -15,6 +15,8 @@ the session ends, forming a browsable history of past handoffs.
 from __future__ import annotations
 
 import os
+import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -150,6 +152,13 @@ def render_handoff(
     return "\n".join(out).rstrip() + "\n"
 
 
+_UPDATED_LINE_RE = re.compile(r"^- \*\*updated\*\*: .*$", re.MULTILINE)
+
+
+def _strip_updated_line(text: str) -> str:
+    return _UPDATED_LINE_RE.sub("", text, count=1)
+
+
 def write_handoff(
     *,
     session_id: str,
@@ -160,7 +169,7 @@ def write_handoff(
     status: str = "active",
     final_summary: str | None = None,
 ) -> tuple[Path, bool]:
-    """Render + write the handoff file. Returns (path, changed)."""
+    """Render + write the handoff file atomically. Returns (path, changed)."""
     path = handoff_path(session_id)
     body = render_handoff(
         session_id=session_id,
@@ -175,8 +184,20 @@ def write_handoff(
     path.parent.chmod(0o700)
     if path.exists():
         path.chmod(0o600)
-        if path.read_text(encoding="utf-8") == body:
+        if _strip_updated_line(path.read_text(encoding="utf-8")) == _strip_updated_line(body):
             return path, False
-    path.write_text(body, encoding="utf-8")
-    path.chmod(0o600)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.chmod(tmp_path, 0o600)
+            fh.write(body)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return path, True

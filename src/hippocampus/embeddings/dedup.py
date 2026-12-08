@@ -8,9 +8,8 @@ candidates for merging via `hippo dedup --merge a b`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
 
-from hippocampus import config
+from hippocampus import config, embeddings
 from hippocampus.embeddings import search as semantic_search
 from hippocampus.embeddings import store as vstore
 from hippocampus.mcp import tools
@@ -24,34 +23,54 @@ class DuplicatePair:
     score: float         # cosine similarity in [0, 1]
 
 
+def _make_pair(fid_a: str, fid_b: str, score: float, live: dict[str, frag_store.Fragment]) -> DuplicatePair:
+    if live[fid_a].confidence >= live[fid_b].confidence:
+        return DuplicatePair(keeper=fid_a, loser=fid_b, score=score)
+    return DuplicatePair(keeper=fid_b, loser=fid_a, score=score)
+
+
 def find_duplicates(*, threshold: float | None = None, limit: int | None = None) -> list[DuplicatePair]:
-    """Pairwise-scan all stored embeddings and return pairs above threshold."""
+    """Pairwise-scan stored embeddings per (model, project) and return pairs above threshold."""
     thr = float(threshold if threshold is not None else config.get_setting("dedup_cosine_threshold") or 0.95)
 
     pairs: list[DuplicatePair] = []
     # Hydrate live fragments once so we can pick keepers in O(n)
     live = {f.id: f for f in frag_store.list_all(limit=10_000_000) if not f.superseded_by}
-    vectors: list[tuple[str, list[float]]] = [
-        (fid, vec) for fid, vec, _model in vstore.iter_all() if fid in live
-    ]
-    n = len(vectors)
-    if n < 2:
-        return []
+    provider = embeddings.load_provider()
+    target_model = provider.model if provider is not None else None
+    groups: dict[tuple[str, str | None, int], list[tuple[str, list[float]]]] = {}
+    for fid, vec, model in vstore.iter_all(model=target_model):
+        frag = live.get(fid)
+        if frag is None or not vec:
+            continue
+        groups.setdefault((model, frag.project, len(vec)), []).append((fid, vec))
 
-    for i in range(n):
-        fid_a, vec_a = vectors[i]
-        for j in range(i + 1, n):
-            fid_b, vec_b = vectors[j]
-            if live[fid_a].project != live[fid_b].project:
-                continue
-            score = semantic_search.cosine(vec_a, vec_b)
-            if score >= thr:
-                conf_a = live[fid_a].confidence
-                conf_b = live[fid_b].confidence
-                if conf_a >= conf_b:
-                    pairs.append(DuplicatePair(keeper=fid_a, loser=fid_b, score=score))
-                else:
-                    pairs.append(DuplicatePair(keeper=fid_b, loser=fid_a, score=score))
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    for items in groups.values():
+        if len(items) < 2:
+            continue
+        if np is not None:
+            mat = np.asarray([vec for _, vec in items], dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            mat = mat / norms
+            sim = mat @ mat.T
+            ii, jj = np.where(np.triu(sim >= thr, k=1))
+            for i, j in zip(ii.tolist(), jj.tolist()):
+                pairs.append(_make_pair(items[i][0], items[j][0], float(sim[i, j]), live))
+        else:
+            m = len(items)
+            for i in range(m):
+                fid_a, vec_a = items[i]
+                for j in range(i + 1, m):
+                    fid_b, vec_b = items[j]
+                    score = semantic_search.cosine(vec_a, vec_b)
+                    if score >= thr:
+                        pairs.append(_make_pair(fid_a, fid_b, score, live))
 
     pairs.sort(key=lambda p: -p.score)
     if limit and limit > 0:

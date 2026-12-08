@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 
 from hippocampus import config
 from hippocampus.storage import fragments as frag_store
+from hippocampus.storage.db import get_ro_conn
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -49,6 +50,42 @@ def ranked_score(frag: frag_store.Fragment, now: datetime | None = None) -> floa
     return min(1.0, score)
 
 
+def _fetch_recent_missing(
+    seen_ids: set[str],
+    min_confidence: float,
+    limit: int,
+    project: str | None,
+    scope: str,
+) -> list[frag_store.Fragment]:
+    """Fetch recently accessed eligible fragments in scope not already in `seen_ids`."""
+    clause, extra = frag_store.scope_clause(project, scope, alias="")
+    query = (
+        "SELECT * FROM fragments WHERE confidence >= ? "
+        "AND review_state = 'approved' AND superseded_by IS NULL"
+        f"{clause} ORDER BY last_accessed_at DESC, confidence DESC LIMIT ?"
+    )
+    params: list = [min_confidence, *extra, limit]
+    with get_ro_conn() as conn:
+        rows = conn.execute(query, params).fetchall()
+        missing_rows = [r for r in rows if r["id"] not in seen_ids]
+        if not missing_rows:
+            return []
+        missing_ids = [r["id"] for r in missing_rows]
+        tags_by_id: dict[str, list[str]] = {}
+        for i in range(0, len(missing_ids), 900):
+            chunk = missing_ids[i : i + 900]
+            placeholders = ",".join("?" * len(chunk))
+            for tr in conn.execute(
+                f"SELECT fragment_id, tag FROM fragment_tags WHERE fragment_id IN ({placeholders}) ORDER BY tag",
+                chunk,
+            ).fetchall():
+                tags_by_id.setdefault(tr["fragment_id"], []).append(tr["tag"])
+        return [
+            frag_store._row_to_fragment(r, tags_by_id.get(r["id"], []), [])
+            for r in missing_rows
+        ]
+
+
 def top_n(
     limit: int | None = None,
     min_confidence: float = 0.0,
@@ -65,14 +102,18 @@ def top_n(
     """
     n = limit if limit is not None else config.TOP_N_DEFAULT
     now = datetime.now(timezone.utc)
+    pool_limit = max(200, n * 4)
 
-    # Fetch a generous candidate pool; then rank in Python so we can apply the
-    # full score (SQLite's math functions are patchy across builds).
+    # Fetch top-confidence and most-recently-accessed candidates so recent
+    # moderate-confidence memories are never crowded out of the scoring pool.
     pool = frag_store.list_all(
-        min_confidence=min_confidence, limit=max(200, n * 4), project=project, scope=scope,
+        min_confidence=min_confidence, limit=pool_limit, project=project, scope=scope,
         eligible_only=True,
     )
-    scored = [(ranked_score(f, now), f) for f in pool]
+    by_id: dict[str, frag_store.Fragment] = {f.id: f for f in pool}
+    for f in _fetch_recent_missing(set(by_id), min_confidence, pool_limit, project, scope):
+        by_id.setdefault(f.id, f)
+    scored = [(ranked_score(f, now), f) for f in by_id.values()]
 
     # Stable two-pass sort: newest access breaks score ties (V11), then score.
     scored.sort(key=lambda t: t[1].last_accessed_at or "", reverse=True)

@@ -184,12 +184,33 @@ def scope_clause(project: str | None, scope: str, alias: str = "f") -> tuple[str
     return f" AND ({col} = ? OR {col} IS NULL)", [project]
 
 
+_SQL_CHUNK = 900
+
+
 def _fetch_tags(conn: sqlite3.Connection, fragment_id: str) -> list[str]:
     rows = conn.execute(
         "SELECT tag FROM fragment_tags WHERE fragment_id = ? ORDER BY tag",
         (fragment_id,),
     ).fetchall()
     return [r["tag"] for r in rows]
+
+
+def _fetch_tags_map(conn: sqlite3.Connection, ids: Sequence[str]) -> dict[str, list[str]]:
+    """Batch-fetch sorted tags for `ids` (chunked to stay within SQLite variable limits)."""
+    if not ids:
+        return {}
+    unique_ids = list(dict.fromkeys(ids))
+    out: dict[str, list[str]] = {fid: [] for fid in unique_ids}
+    for i in range(0, len(unique_ids), _SQL_CHUNK):
+        chunk = unique_ids[i : i + _SQL_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT fragment_id, tag FROM fragment_tags WHERE fragment_id IN ({placeholders}) ORDER BY fragment_id, tag",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            out[r["fragment_id"]].append(r["tag"])
+    return out
 
 
 def _fetch_associations(conn: sqlite3.Connection, fragment_id: str, limit: int = 20) -> list[str]:
@@ -207,6 +228,31 @@ def _fetch_associations(conn: sqlite3.Connection, fragment_id: str, limit: int =
         (fragment_id, fragment_id, limit),
     ).fetchall()
     return [r["other"] for r in rows]
+
+
+def _fetch_associations_map(
+    conn: sqlite3.Connection, ids: Sequence[str], limit: int = 20
+) -> dict[str, list[str]]:
+    """Batch-fetch top `limit` associated fragment IDs per fragment, ordered by weight desc."""
+    if not ids:
+        return {}
+    unique_ids = list(dict.fromkeys(ids))
+    if limit <= 0:
+        return {fid: [] for fid in unique_ids}
+    buckets: dict[str, list[tuple[float, str]]] = {fid: [] for fid in unique_ids}
+    for i in range(0, len(unique_ids), _SQL_CHUNK):
+        chunk = unique_ids[i : i + _SQL_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        for sql in (
+            f"SELECT fragment_a AS fid, fragment_b AS other, weight FROM associations WHERE fragment_a IN ({placeholders})",
+            f"SELECT fragment_b AS fid, fragment_a AS other, weight FROM associations WHERE fragment_b IN ({placeholders})",
+        ):
+            for r in conn.execute(sql, chunk).fetchall():
+                buckets[r["fid"]].append((float(r["weight"]), r["other"]))
+    return {
+        fid: [other for _, other in sorted(edges, key=lambda pair: -pair[0])[:limit]]
+        for fid, edges in buckets.items()
+    }
 
 
 def create(
@@ -350,6 +396,14 @@ def update_fields(
         sets.append("evidence_at = ?")
         params.append(evidence_at)
 
+    add_tags = clean_tags(add_tags)
+    if add_tags:
+        try:
+            from hippocampus.storage import tag_canonical
+            add_tags = tag_canonical.canonicalize(add_tags)
+        except Exception:
+            add_tags = list(add_tags)
+
     # updated_at tracks content edits only; boosts/decay leave it alone so the
     # sync merge rule "newer updated_at wins" orders real edits (V11).
     content_edit = any(
@@ -360,10 +414,11 @@ def update_fields(
         params.append(_utc_now())
 
     with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM fragments WHERE id = ?", (fragment_id,)).fetchone():
+            return None
         if sets:
             params.append(fragment_id)
             conn.execute(f"UPDATE fragments SET {', '.join(sets)} WHERE id = ?", params)
-        add_tags = clean_tags(add_tags)
         if add_tags:
             conn.executemany(
                 "INSERT OR IGNORE INTO fragment_tags(fragment_id, tag) VALUES (?, ?)",
@@ -424,18 +479,20 @@ def search_fts(
             FROM fragments_fts
             JOIN fragments f ON f.rowid = fragments_fts.rowid
             WHERE fragments_fts MATCH ?
-              AND f.confidence >= ?{clause}
+              AND f.confidence >= ?
+              AND f.superseded_by IS NULL{clause}
             ORDER BY fragments_fts.rank, f.confidence DESC
             LIMIT ?
             """,
             (query, min_confidence, *extra, limit),
         ).fetchall()
-        frags: list[Fragment] = []
-        for row in rows:
-            tags = _fetch_tags(conn, row["id"])
-            assoc = _fetch_associations(conn, row["id"])
-            frags.append(_row_to_fragment(row, tags, assoc))
-    return frags
+        ids = [row["id"] for row in rows]
+        tags_map = _fetch_tags_map(conn, ids)
+        assoc_map = _fetch_associations_map(conn, ids)
+    return [
+        _row_to_fragment(row, tags_map.get(row["id"], []), assoc_map.get(row["id"], []))
+        for row in rows
+    ]
 
 
 def list_by_tag(tag: str, limit: int = 50) -> list[Fragment]:
@@ -451,12 +508,13 @@ def list_by_tag(tag: str, limit: int = 50) -> list[Fragment]:
             """,
             (tag, limit),
         ).fetchall()
-        frags: list[Fragment] = []
-        for row in rows:
-            tags = _fetch_tags(conn, row["id"])
-            assoc = _fetch_associations(conn, row["id"])
-            frags.append(_row_to_fragment(row, tags, assoc))
-    return frags
+        ids = [row["id"] for row in rows]
+        tags_map = _fetch_tags_map(conn, ids)
+        assoc_map = _fetch_associations_map(conn, ids)
+    return [
+        _row_to_fragment(row, tags_map.get(row["id"], []), assoc_map.get(row["id"], []))
+        for row in rows
+    ]
 
 
 def list_all(
@@ -481,11 +539,8 @@ def list_all(
     params.append(limit)
     with get_ro_conn() as conn:
         rows = conn.execute(query, params).fetchall()
-        frags: list[Fragment] = []
-        for row in rows:
-            tags = _fetch_tags(conn, row["id"])
-            frags.append(_row_to_fragment(row, tags, []))
-    return frags
+        tags_map = _fetch_tags_map(conn, [row["id"] for row in rows])
+    return [_row_to_fragment(row, tags_map.get(row["id"], []), []) for row in rows]
 
 
 def count() -> int:
@@ -497,9 +552,10 @@ def count() -> int:
 def iter_all() -> Iterable[Fragment]:
     """Stream every fragment (used by decay/archive loops)."""
     with get_ro_conn() as conn:
-        for row in conn.execute("SELECT * FROM fragments").fetchall():
-            tags = _fetch_tags(conn, row["id"])
-            yield _row_to_fragment(row, tags, [])
+        rows = conn.execute("SELECT * FROM fragments").fetchall()
+        tags_map = _fetch_tags_map(conn, [row["id"] for row in rows])
+        frags = [_row_to_fragment(row, tags_map.get(row["id"], []), []) for row in rows]
+    yield from frags
 
 
 def ids_in_scope(project: str | None, scope: str) -> set[str] | None:
@@ -543,4 +599,5 @@ def list_candidates(limit: int = 50, source_type: str | Sequence[str] | None = N
     params.append(limit)
     with get_ro_conn() as conn:
         rows = conn.execute(query, params).fetchall()
-        return [_row_to_fragment(row, _fetch_tags(conn, row["id"]), []) for row in rows]
+        tags_map = _fetch_tags_map(conn, [row["id"] for row in rows])
+    return [_row_to_fragment(row, tags_map.get(row["id"], []), []) for row in rows]

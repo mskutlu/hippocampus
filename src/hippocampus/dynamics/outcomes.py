@@ -64,19 +64,6 @@ def _step(confidence: float, outcome: str, strength: str, scale: float) -> float
     return 0.0
 
 
-def _record(session_id: str, fragment_id: str, outcome: str, strength: str, source: str, delta: float) -> bool:
-    with get_conn() as conn:
-        cur = conn.execute(
-            """
-            INSERT OR IGNORE INTO fragment_outcomes
-                (session_id, fragment_id, outcome, strength, source, delta)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (session_id, fragment_id, outcome, strength, source, delta),
-        )
-        return cur.rowcount > 0
-
-
 def apply(
     session_id: str | None,
     fragment_id: str,
@@ -86,33 +73,70 @@ def apply(
     *,
     scale: float = 1.0,
 ) -> float | None:
-    """Record and apply one outcome. Returns the confidence delta, or None if skipped."""
-    current = frag_store.get(fragment_id)
-    if current is None:
-        return None
-    delta = _step(current.confidence, outcome, strength, scale)
+    """Record and apply one outcome atomically. Returns the confidence delta, or None if skipped."""
     shadow = shadow_mode()
     stored_source = f"{SHADOW_PREFIX}{source}" if shadow else source
-    if not _record(session_id or NO_SESSION, fragment_id, outcome, strength, stored_source, delta):
-        return None
-    if shadow:
-        return delta
-    if outcome == "neutral":
-        return 0.0
-    helped = 1 if outcome == "helped" and strength != "weak" else 0
-    hurt = 1 if outcome == "hurt" else 0
-    if delta == 0.0 and not helped and not hurt:
-        return 0.0
-    updated = frag_store.update_fields(
-        fragment_id,
-        confidence=current.confidence + delta,
-        helped_delta=helped,
-        hurt_delta=hurt,
-        evidence_at=_utc_now(),
-        below_threshold_since=None if outcome == "helped" else False,
-    )
-    if helped and updated is not None:
-        _maybe_auto_pin(updated, session_id)
+    sid = session_id or NO_SESSION
+    updated_frag: frag_store.Fragment | None = None
+    helped = 0
+    delta = 0.0
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM fragments WHERE id = ?", (fragment_id,)).fetchone()
+        if row is None:
+            return None
+        current_conf = float(row["confidence"])
+        delta = _step(current_conf, outcome, strength, scale)
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO fragment_outcomes
+                (session_id, fragment_id, outcome, strength, source, delta)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (sid, fragment_id, outcome, strength, stored_source, delta),
+        )
+        if cur.rowcount == 0:
+            return None
+        if shadow:
+            return delta
+        if outcome == "neutral":
+            return 0.0
+        helped = 1 if outcome == "helped" and strength != "weak" else 0
+        hurt = 1 if outcome == "hurt" else 0
+        if delta == 0.0 and not helped and not hurt:
+            return 0.0
+
+        now = _utc_now()
+        new_conf = max(config.CONFIDENCE_MIN, min(config.CONFIDENCE_MAX, current_conf + delta))
+        below_since = row["below_threshold_since"]
+        if new_conf < config.ARCHIVE_THRESHOLD and below_since is None:
+            below_since = now
+        elif outcome == "helped" and new_conf >= config.ARCHIVE_THRESHOLD:
+            below_since = None
+
+        conn.execute(
+            """
+            UPDATE fragments
+            SET confidence = ?,
+                helped_count = helped_count + ?,
+                hurt_count = hurt_count + ?,
+                evidence_at = ?,
+                below_threshold_since = ?
+            WHERE id = ?
+            """,
+            (new_conf, helped, hurt, now, below_since, fragment_id),
+        )
+        updated_row = conn.execute("SELECT * FROM fragments WHERE id = ?", (fragment_id,)).fetchone()
+        if updated_row is not None:
+            tags = frag_store._fetch_tags(conn, fragment_id)
+            assoc = frag_store._fetch_associations(conn, fragment_id)
+            updated_frag = frag_store._row_to_fragment(updated_row, tags, assoc)
+
+    if updated_frag is not None:
+        if frag_store._mirror_write_hook:
+            frag_store._mirror_write_hook(updated_frag.to_dict())
+        if helped:
+            _maybe_auto_pin(updated_frag, session_id)
     return delta
 
 
@@ -178,11 +202,19 @@ def on_ask(session_id: str, prompt: str, ask_entry_id: int) -> int:
 
 
 def _record_shadow_settle(session_id: str, batch: list[tuple[str, str]]) -> int:
+    if not batch:
+        return 0
+    unique_ids = list({fid for fid, _ in batch})
     with get_conn() as conn:
-        conf = {
-            r["id"]: float(r["confidence"])
-            for r in conn.execute("SELECT id, confidence FROM fragments").fetchall()
-        }
+        conf: dict[str, float] = {}
+        for i in range(0, len(unique_ids), 900):
+            chunk = unique_ids[i : i + 900]
+            placeholders = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, confidence FROM fragments WHERE id IN ({placeholders})",
+                chunk,
+            ).fetchall():
+                conf[r["id"]] = float(r["confidence"])
         rows = [
             (session_id, fid, outcome, "weak", f"{SHADOW_PREFIX}settle", _step(conf[fid], outcome, "weak", 1.0))
             for fid, outcome in batch

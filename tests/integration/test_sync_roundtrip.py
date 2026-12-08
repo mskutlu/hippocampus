@@ -66,16 +66,22 @@ def test_health_reports_device_lag(hippo_env, tmp_path, monkeypatch, server):
         F.create("x", summary="x")
         sync.sync(transport)
         dev = sync.device_id()
-    status = client.get("/v1/health").json()
+    unauth = client.get("/v1/health").json()
+    assert unauth["ok"] is True
+    assert "device_status" not in unauth
+    status = client.get("/v1/health", headers={"Authorization": f"Bearer {TOKEN}"}).json()
     row = next(d for d in status["device_status"] if d["device"] == dev)
     assert row["last_push_at"] and row["last_pull_at"] and row["behind"] == 0
 
 
 def test_server_requires_token(server):
     client, _ = server
-    assert client.get("/v1/health").status_code == 200
+    r = client.get("/v1/health")
+    assert r.status_code == 200
+    assert "device_status" not in r.json()
     assert client.get("/v1/pull?since=0&device=x").status_code == 401
     assert client.post("/v1/push", json={"device": "x", "ops": []}, headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert client.get("/openapi.json").status_code == 404
 
 
 def test_two_devices_converge(hippo_env, tmp_path, monkeypatch, server):
@@ -199,3 +205,86 @@ def test_association_ops_are_batched(hippo_env, tmp_path, monkeypatch, server):
     kinds = [op["entity"] for op in r["ops"]]
     assert kinds.count("associations") == 1 and "association" not in kinds
     assert len(next(op for op in r["ops"] if op["entity"] == "associations")["payload"]["pairs"]) == 66
+
+
+def test_tag_deletion_roundtrip_and_projects_no_echo(hippo_env, tmp_path, monkeypatch, server):
+    _, transport = server
+    from hippocampus import projects
+    from hippocampus.storage import fragments as F
+    from hippocampus.sync import client as sync
+
+    a = Device("a", tmp_path, monkeypatch)
+    b = Device("b", tmp_path, monkeypatch)
+
+    with a:
+        projects.save({"acme": {"remotes": ["gitlab.com/x/*"], "paths": [], "aliases": []}})
+        f = F.create("tag delete test", summary="td", tags=["keep", "remove-me"])
+        sync.sync(transport)
+
+    with b:
+        out = sync.sync(transport)
+        assert out["pull"]["config"] == 1
+        assert F.get(f.id).tags == ["keep", "remove-me"]
+        # Pulling projects.json must not echo it back on subsequent syncs.
+        assert sync.sync(transport)["push"]["pushed"] == 0
+
+    with a:
+        F.update_fields(f.id, remove_tags=["remove-me"])
+        sync.sync(transport)
+
+    with b:
+        out = sync.sync(transport)
+        assert out["pull"]["fragments"] == 1
+        assert F.get(f.id).tags == ["keep"]
+        assert sync.sync(transport)["push"]["pushed"] == 0
+
+
+def test_tombstone_on_unknown_local_fragment_blocks_stale_upsert(hippo_env, tmp_path, monkeypatch, server):
+    _, transport = server
+    from hippocampus.storage import fragments as F
+    from hippocampus.sync import client as sync
+
+    a = Device("a", tmp_path, monkeypatch)
+    b = Device("b", tmp_path, monkeypatch)
+    c = Device("c", tmp_path, monkeypatch)
+
+    with a:
+        f = F.create("ephemeral", summary="eph")
+        sync.sync(transport)
+        stale_payload = f.to_dict()
+
+    with b:
+        sync.sync(transport)
+        assert F.get(f.id) is not None
+        F.delete(f.id)
+        sync.sync(transport)
+
+    # Device C pulls tombstone after A's upsert or even when tombstone arrives on unknown local fragment.
+    with c:
+        # Simulate C never having seen the upsert (apply only the tombstone directly first).
+        deleted_at = "2099-01-01T00:00:00.000000Z"
+        res = sync.apply_ops([
+            {"entity": "tombstone", "entity_id": f.id, "op": "delete", "payload": {"deleted_at": deleted_at}},
+        ])
+        assert res["deleted"] == 0 and res["skipped"] == 1
+        # A stale upsert from a third device must NOT resurrect the fragment.
+        res2 = sync.apply_ops([
+            {"entity": "fragment", "entity_id": f.id, "op": "upsert", "payload": stale_payload},
+        ])
+        assert res2["fragments"] == 0 and res2["skipped"] == 1
+        assert F.get(f.id) is None
+        # Nor should C echo the pulled tombstone.
+        assert sync.collect_ops("") == []
+
+
+def test_push_rejects_oversized_payload(hippo_env, tmp_path, monkeypatch, server):
+    client, _ = server
+    from hippocampus.sync import server as sync_server
+
+    monkeypatch.setattr(sync_server, "MAX_PUSH_BYTES", 256)
+    r = client.post(
+        "/v1/push",
+        json={"device": "dev1", "ops": [{"entity": "fragment", "entity_id": "frag_x", "op": "upsert", "payload": {"content": "x" * 500}}]},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    assert r.status_code == 413

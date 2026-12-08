@@ -207,6 +207,7 @@ def grouped_for_render(
     max_notes: int = 5,
 ) -> dict:
     """Group entries into the buckets the renderer uses."""
+    entries = list(entries)
     buckets: dict[str, list[LedgerEntry]] = {k: [] for k in VALID_KINDS}
     for e in entries:
         buckets[e.kind].append(e)

@@ -54,6 +54,17 @@ class DetectedRule:
     summary: str           # short label derived from `sentence`
 
 
+def _split_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Split `text` into sentences while keeping exact character offsets."""
+    spans: list[tuple[int, int, str]] = []
+    pos = 0
+    for sep in _SENT_SPLIT.finditer(text):
+        spans.append((pos, sep.start(), text[pos : sep.start()]))
+        pos = sep.end()
+    spans.append((pos, len(text), text[pos:]))
+    return spans
+
+
 def detect(prompt: str) -> Optional[DetectedRule]:
     """Return a DetectedRule iff `prompt` contains an autoremember trigger."""
     if not prompt or len(prompt.strip()) < int(config.get_setting("autoremember_min_chars") or 0):
@@ -67,17 +78,14 @@ def detect(prompt: str) -> Optional[DetectedRule]:
         return None
     trigger = m.group(1).lower()
 
-    # Find the sentence containing the trigger by scanning forward/backward.
-    sentences = _SENT_SPLIT.split(text)
-    # Re-tokenise with the offsets to find which sentence the trigger lives in
+    # Locate the sentence containing the trigger using exact string offsets.
+    spans = _split_with_spans(text)
+    sentences = [s for _, _, s in spans]
     trigger_idx = 0
-    running = 0
-    for i, s in enumerate(sentences):
-        # +1 for the space removed by the split (approximation)
-        if running + len(s) >= m.start():
+    for i, (_start, end, _s) in enumerate(spans):
+        if m.start() < end:
             trigger_idx = i
             break
-        running += len(s) + 1
 
     sentence = sentences[trigger_idx].strip()
     max_len = int(config.get_setting("autoremember_max_sentence_chars") or 0)
@@ -106,13 +114,17 @@ def auto_remember_from_prompt(prompt: str, *, client: str = "unknown") -> dict |
         return None
 
     # Defer imports to keep this module light
-    from hippocampus.storage import fragments as frag_store
+    from hippocampus.storage.db import get_ro_conn
     from hippocampus.mcp import tools as T
 
     # Dedup by summary text
-    for existing in frag_store.list_all(min_confidence=0.0, limit=500):
-        if (existing.summary or "").strip() == rule.summary.strip():
-            return None
+    with get_ro_conn() as conn:
+        dup = conn.execute(
+            "SELECT 1 FROM fragments WHERE trim(summary) = ? LIMIT 1",
+            (rule.summary.strip(),),
+        ).fetchone()
+    if dup is not None:
+        return None
 
     tags = ["auto-remembered", client]
     res = T.remember(

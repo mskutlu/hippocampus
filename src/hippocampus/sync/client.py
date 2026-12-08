@@ -9,7 +9,9 @@ tests.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import logging
 import os
 import urllib.error
 import urllib.request
@@ -24,6 +26,8 @@ from hippocampus.dynamics import outcomes
 from hippocampus.storage import fragments as frag_store
 from hippocampus.storage.db import get_conn, get_ro_conn
 from hippocampus.sync import merge
+
+log = logging.getLogger("hippocampus.sync.client")
 
 BATCH = 200
 Transport = Callable[[str, str, dict | None], dict]  # (method, path, body) -> json
@@ -66,6 +70,11 @@ def _frag_sig(row: dict, emb_b64: str | None) -> str:
 
 def _assoc_sig(row: dict) -> str:
     return f"{row.get('weight') or 0}|{row.get('co_accessed_count') or 0}|{row.get('last_co_accessed_at') or ''}"
+
+
+def _projects_sig(rules: dict[str, Any]) -> str:
+    raw = json.dumps(rules, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 def _applied(conn) -> dict[str, str]:
@@ -196,10 +205,12 @@ def collect_ops(since: str) -> list[dict[str, Any]]:
     if ppath.exists():
         mtime = datetime.fromtimestamp(ppath.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         if mtime > since:
-            ops.append({
-                "entity": "config", "entity_id": "projects", "op": "upsert",
-                "updated_at": mtime, "payload": projects.load(),
-            })
+            rules = projects.load()
+            if applied.get("config:projects") != _projects_sig(rules):
+                ops.append({
+                    "entity": "config", "entity_id": "projects", "op": "upsert",
+                    "updated_at": mtime, "payload": rules,
+                })
     return ops
 
 
@@ -241,27 +252,57 @@ def _write_fragment(conn, merged: dict[str, Any]) -> None:
             int(merged.get("helped_count") or 0), int(merged.get("hurt_count") or 0), merged.get("evidence_at"),
         ),
     )
-    conn.executemany(
-        "INSERT OR IGNORE INTO fragment_tags(fragment_id, tag) VALUES (?, ?)",
-        [(merged["id"], t) for t in merged.get("tags") or []],
-    )
+    conn.execute("DELETE FROM fragment_tags WHERE fragment_id = ?", (merged["id"],))
+    tags = merged.get("tags") or []
+    if tags:
+        conn.executemany(
+            "INSERT OR IGNORE INTO fragment_tags(fragment_id, tag) VALUES (?, ?)",
+            [(merged["id"], t) for t in tags],
+        )
 
 
 def _apply_embedding(conn, fid: str, emb: dict[str, Any] | None) -> bool:
-    if not emb:
+    if not emb or not isinstance(emb, dict):
         return False
     if emb.get("model") != config.get_setting("embedding_model"):
         return False
-    blob = base64.b64decode(emb["vector_b64"])
+    try:
+        dim = int(emb.get("dim") or 0)
+    except (TypeError, ValueError):
+        log.warning("invalid embedding dim for fragment %s: %r", fid, emb.get("dim"))
+        return False
+    if dim <= 0:
+        log.warning("non-positive embedding dim for fragment %s: %d", fid, dim)
+        return False
+    raw_b64 = emb.get("vector_b64")
+    if not isinstance(raw_b64, str) or not raw_b64:
+        log.warning("missing embedding vector_b64 for fragment %s", fid)
+        return False
+    try:
+        blob = base64.b64decode(raw_b64.strip(), validate=True)
+    except (ValueError, TypeError) as exc:
+        log.warning("invalid embedding base64 for fragment %s: %s", fid, exc)
+        return False
+    if len(blob) != dim * 4:
+        log.warning(
+            "embedding byte length mismatch for fragment %s: got %d, expected %d",
+            fid, len(blob), dim * 4,
+        )
+        return False
     current = conn.execute("SELECT vector FROM fragment_embeddings WHERE fragment_id = ?", (fid,)).fetchone()
     if current and bytes(current["vector"]) == blob:
         return False
     conn.execute(
         """
-        INSERT INTO fragment_embeddings (fragment_id, vector, dim, model) VALUES (?, ?, ?, ?)
-        ON CONFLICT(fragment_id) DO UPDATE SET vector = excluded.vector, dim = excluded.dim, model = excluded.model
+        INSERT INTO fragment_embeddings (fragment_id, vector, dim, model, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(fragment_id) DO UPDATE SET
+            vector = excluded.vector,
+            dim = excluded.dim,
+            model = excluded.model,
+            created_at = excluded.created_at
         """,
-        (fid, blob, int(emb["dim"]), emb["model"]),
+        (fid, blob, dim, emb["model"], _now()),
     )
     return True
 
@@ -294,6 +335,8 @@ def _upsert_association(conn, payload: dict[str, Any]) -> bool:
 def apply_ops(ops: list[dict[str, Any]]) -> dict[str, int]:
     stats = {"fragments": 0, "deleted": 0, "associations": 0, "config": 0, "skipped": 0}
     rebase_compress = float(config.get_setting("rebase_compress")) if outcomes.evidence_mode() else None
+    written_ids: dict[str, None] = {}
+    deleted_ids: dict[str, None] = {}
     with get_conn() as conn:
         for op in ops:
             entity, eid, payload = op.get("entity"), op.get("entity_id"), op.get("payload") or {}
@@ -306,6 +349,8 @@ def apply_ops(ops: list[dict[str, Any]]) -> dict[str, int]:
                 row_changed = merge.changed(local, merged)
                 if row_changed:
                     _write_fragment(conn, merged)
+                    written_ids[eid] = None
+                    deleted_ids.pop(eid, None)
                 emb_changed = _apply_embedding(conn, eid, payload.get("embedding")) if (row_changed or local) else False
                 if not row_changed and not emb_changed:
                     stats["skipped"] += 1
@@ -324,8 +369,17 @@ def apply_ops(ops: list[dict[str, Any]]) -> dict[str, int]:
                     # time so it can't beat edits made after it, and don't echo it.
                     conn.execute("UPDATE fragment_tombstones SET deleted_at = ? WHERE fragment_id = ?", (deleted_at, eid))
                     _mark_applied(conn, f"tomb:{eid}", deleted_at)
+                    written_ids.pop(eid, None)
+                    deleted_ids[eid] = None
                     stats["deleted"] += 1
                 else:
+                    if local is None and deleted_at:
+                        cur = conn.execute(
+                            "INSERT OR IGNORE INTO fragment_tombstones(fragment_id, deleted_at) VALUES (?, ?)",
+                            (eid, deleted_at),
+                        )
+                        if cur.rowcount > 0:
+                            _mark_applied(conn, f"tomb:{eid}", deleted_at)
                     stats["skipped"] += 1
             elif entity == "association":
                 if _upsert_association(conn, payload):
@@ -342,13 +396,25 @@ def apply_ops(ops: list[dict[str, Any]]) -> dict[str, int]:
                 if isinstance(payload, dict) and payload:
                     local_rules = projects.load()
                     for name, rule in payload.items():
+                        if not isinstance(rule, dict):
+                            continue
                         mine = local_rules.setdefault(name, {"remotes": [], "paths": [], "aliases": []})
                         for key in ("remotes", "paths", "aliases"):
                             for v in rule.get(key, []) or []:
                                 if v not in mine[key]:
                                     mine[key].append(v)
                     projects.save(local_rules)
+                    _mark_applied(conn, "config:projects", _projects_sig(local_rules))
                     stats["config"] += 1
+
+    if frag_store._mirror_write_hook and written_ids:
+        for fid in written_ids:
+            frag = frag_store.get(fid)
+            if frag is not None:
+                frag_store._mirror_write_hook(frag.to_dict())
+    if frag_store._mirror_delete_hook and deleted_ids:
+        for fid in deleted_ids:
+            frag_store._mirror_delete_hook(fid)
     return stats
 
 
@@ -380,13 +446,17 @@ def pull(transport: Transport | None = None) -> dict[str, Any]:
     while True:
         resp = transport("GET", f"/v1/pull?since={since}&device={dev}", None)
         ops = resp.get("ops") or []
+        next_seq = int(resp.get("next_seq") or since)
         if not ops:
+            if next_seq > since:
+                since = next_seq
+                set_state("last_pull_seq", str(since))
             break
         stats = apply_ops(ops)
         for k in totals:
             totals[k] += stats.get(k, 0)
         received += len(ops)
-        since = int(resp.get("next_seq") or since)
+        since = next_seq
         set_state("last_pull_seq", str(since))
         if not resp.get("more"):
             break

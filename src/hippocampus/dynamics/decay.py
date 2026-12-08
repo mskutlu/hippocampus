@@ -86,7 +86,8 @@ def run_decay_cycle(*, dry_run: bool = False) -> DecayResult:
     result = DecayResult()
     now_iso = _utc_now()
 
-    for frag in frag_store.iter_all():
+    frags = list(frag_store.iter_all())
+    for frag in frags:
         result.fragments_scanned += 1
 
         if frag.pinned:
@@ -104,7 +105,14 @@ def run_decay_cycle(*, dry_run: bool = False) -> DecayResult:
 
         new_conf = max(config.CONFIDENCE_MIN, frag.confidence - config.DECAY_DELTA)
         if new_conf == frag.confidence:
-            # already at floor; nothing to log
+            # Already at floor; still start the archive grace period if unflagged.
+            if (
+                not dry_run
+                and frag.confidence < config.ARCHIVE_THRESHOLD
+                and frag.below_threshold_since is None
+            ):
+                frag_store.update_fields(frag.id, below_threshold_since=now_iso)
+                result.fragments_flagged_for_archive += 1
             continue
 
         if not dry_run:

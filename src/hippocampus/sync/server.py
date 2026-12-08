@@ -13,14 +13,17 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from hippocampus import config
+from hippocampus.storage.wal import enable_wal
 
 try:
-    from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
+    from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
     import uvicorn
 
     FASTAPI_AVAILABLE = True
@@ -29,6 +32,10 @@ except ImportError:  # pragma: no cover
 
 PULL_CAP = 500
 MAX_OPS_PER_PUSH = 1000
+MAX_PUSH_BYTES = 10 * 1024 * 1024
+
+_INITIALIZED_DBS: set[tuple[str, int]] = set()
+_INIT_LOCK = threading.Lock()
 
 
 def oplog_path() -> Path:
@@ -48,12 +55,7 @@ def generate_token() -> str:
     return token
 
 
-def _connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 10000")
+def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS ops (
@@ -79,7 +81,29 @@ def _connect(path: Path) -> sqlite3.Connection:
         )
         """
     )
-    return conn
+
+
+@contextmanager
+def _connect(path: Path) -> Iterator[sqlite3.Connection]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        enable_wal(conn)
+        key = (str(path.resolve()), path.stat().st_ino)
+        if key not in _INITIALIZED_DBS:
+            with _INIT_LOCK:
+                if key not in _INITIALIZED_DBS:
+                    _ensure_schema(conn)
+                    conn.commit()
+                    _INITIALIZED_DBS.add(key)
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _touch_device(conn: sqlite3.Connection, device: str, *, push: bool = False, pull_seq: int | None = None) -> None:
@@ -126,11 +150,16 @@ def append_ops(path: Path, device: str, ops: list[dict[str, Any]]) -> int:
 
 def read_ops(path: Path, since: int, exclude_device: str, limit: int = PULL_CAP) -> tuple[list[dict[str, Any]], int, bool]:
     with _connect(path) as conn:
+        # Read ops and head_seq in one snapshot before releasing the read txn
+        # so concurrent pushes cannot land between the two queries or cause a
+        # WAL read-to-write lock upgrade conflict when _touch_device writes.
+        conn.execute("BEGIN")
         rows = conn.execute(
             "SELECT seq, device, entity, entity_id, op, payload, updated_at FROM ops WHERE seq > ? AND device != ? ORDER BY seq LIMIT ?",
             (since, exclude_device, limit + 1),
         ).fetchall()
         head = conn.execute("SELECT MAX(seq) AS s FROM ops").fetchone()["s"] or 0
+        conn.execute("COMMIT")
         more = len(rows) > limit
         rows = rows[:limit]
         ops = [
@@ -149,28 +178,49 @@ def create_app(*, token: str | None = None, db_path: Path | None = None) -> "Fas
     expected = token or server_token()
     path = db_path or oplog_path()
     backfill_devices(path)
-    app = FastAPI(title="Hippocampus sync", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Hippocampus sync", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def _authorized(authorization: str | None) -> bool:
+        return bool(authorization and secrets.compare_digest(authorization, f"Bearer {expected}"))
 
     def auth(authorization: str | None = Header(default=None)) -> None:
-        if not authorization or not secrets.compare_digest(authorization, f"Bearer {expected}"):
+        if not _authorized(authorization):
             raise HTTPException(status_code=401, detail="unauthorized")
 
     @app.get("/v1/health")
-    def health() -> dict:
+    def health(authorization: str | None = Header(default=None)) -> dict:
         with _connect(path) as conn:
             head = conn.execute("SELECT MAX(seq) AS s FROM ops").fetchone()["s"] or 0
-        devices = list_devices(path)
-        return {
+            devices = [dict(r) for r in conn.execute("SELECT * FROM devices ORDER BY device").fetchall()]
+        resp: dict[str, Any] = {
             "ok": True,
             "head_seq": int(head),
             "devices": len(devices),
-            "device_status": [
-                {**d, "behind": int(head) - int(d.get("last_pull_seq") or 0)} for d in devices
-            ],
         }
+        if _authorized(authorization):
+            resp["device_status"] = [
+                {**d, "behind": int(head) - int(d.get("last_pull_seq") or 0)} for d in devices
+            ]
+        return resp
 
     @app.post("/v1/push", dependencies=[Depends(auth)])
-    def push(body: dict = Body(...)) -> dict:
+    async def push(request: Request) -> dict:
+        cl = request.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > MAX_PUSH_BYTES:
+                    raise HTTPException(status_code=413, detail="payload too large")
+            except ValueError:
+                pass
+        raw = await request.body()
+        if len(raw) > MAX_PUSH_BYTES:
+            raise HTTPException(status_code=413, detail="payload too large")
+        try:
+            body = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="invalid json") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="device and ops required")
         device = str(body.get("device") or "").strip()
         ops = body.get("ops") or []
         if not device or not isinstance(ops, list):

@@ -12,7 +12,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
 from hippocampus import config
+from hippocampus.storage.wal import enable_wal
 
 _PACKAGE_MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
 MIGRATIONS_DIR = (
@@ -22,10 +28,13 @@ MIGRATIONS_DIR = (
 )
 
 
-def _apply_pragmas(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode = WAL")
+def _apply_pragmas(conn: sqlite3.Connection, *, read_only: bool = False) -> None:
+    if read_only:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        return
+    enable_wal(conn, 5000)
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA synchronous = NORMAL")
 
 
@@ -40,13 +49,14 @@ def get_conn(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
     config.secure_file(path)
     conn.row_factory = sqlite3.Row
-    _apply_pragmas(conn)
     try:
-        conn.execute("BEGIN")
+        _apply_pragmas(conn)
+        conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
     finally:
         conn.close()
@@ -60,16 +70,12 @@ def get_ro_conn(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
     """Read-only connection: no BEGIN/COMMIT overhead, no transaction."""
     path = Path(db_path or config.DB_PATH)
     conn = sqlite3.connect(path, timeout=5.0)
-    config.secure_file(path)
     conn.row_factory = sqlite3.Row
-    _apply_pragmas(conn)
     try:
+        _apply_pragmas(conn, read_only=True)
         yield conn
     finally:
         conn.close()
-        config.secure_file(path)
-        config.secure_file(Path(f"{path}-wal"))
-        config.secure_file(Path(f"{path}-shm"))
 
 
 def vacuum(db_path: Path | None = None) -> int:
@@ -103,18 +109,25 @@ def init_db(db_path: Path | None = None) -> None:
     if not migration_files:
         raise RuntimeError(f"No migrations found in {MIGRATIONS_DIR}")
 
-    # We use a non-transactional connection here because CREATE VIRTUAL TABLE
-    # on fts5 does not play nice with a surrounding BEGIN on some builds.
-    conn: sqlite3.Connection | None = sqlite3.connect(
-        path,
-        isolation_level=None,
-        timeout=5.0,
-    )
-    config.secure_file(path)
-    conn.row_factory = sqlite3.Row
-    _apply_pragmas(conn)
+    lock_path = path.with_name(f"{path.name}.migrate.lock")
+    lock_fp = lock_path.open("a+", encoding="utf-8")
+    config.secure_file(lock_path)
+    if fcntl is not None:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+
+    conn: sqlite3.Connection | None = None
     rollback_backup: Path | None = None
     try:
+        # We use a non-transactional connection here because CREATE VIRTUAL TABLE
+        # on fts5 does not play nice with a surrounding BEGIN on some builds.
+        conn = sqlite3.connect(
+            path,
+            isolation_level=None,
+            timeout=5.0,
+        )
+        config.secure_file(path)
+        conn.row_factory = sqlite3.Row
+        _apply_pragmas(conn)
         applied = applied_versions(conn)
         pending = [
             migration
@@ -131,8 +144,9 @@ def init_db(db_path: Path | None = None) -> None:
             sql = mf.read_text(encoding="utf-8")
             conn.executescript(sql)
     except Exception:
-        conn.close()
-        conn = None
+        if conn is not None:
+            conn.close()
+            conn = None
         if rollback_backup:
             from hippocampus.storage import backup
 
@@ -143,8 +157,15 @@ def init_db(db_path: Path | None = None) -> None:
             )
         raise
     finally:
-        if conn is not None:
-            conn.close()
-        config.secure_file(path)
-        config.secure_file(Path(f"{path}-wal"))
-        config.secure_file(Path(f"{path}-shm"))
+        try:
+            if conn is not None:
+                conn.close()
+            config.secure_file(path)
+            config.secure_file(Path(f"{path}-wal"))
+            config.secure_file(Path(f"{path}-shm"))
+        finally:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fp.close()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -36,6 +37,8 @@ def prune(directory: Path, retention: int) -> list[str]:
             *directory.glob("hippocampus-*.db"),
             *directory.glob("pre-restore-*.db"),
             *directory.glob("pre-migration-*.db"),
+            *directory.glob("pre-purge-*.db"),
+            *directory.glob("pre-tag-prune-*.db"),
         ],
         key=lambda path: (path.stat().st_mtime_ns, path.name),
         reverse=True,
@@ -61,6 +64,7 @@ def create(
     backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     backup_dir.chmod(0o700)
     target_path = backup_dir / f"{prefix}-{_timestamp()}.db"
+    os.close(os.open(target_path, os.O_CREAT | os.O_WRONLY, 0o600))
 
     with closing(_connect(source_path)) as source_conn, closing(_connect(target_path)) as target_conn:
         source_conn.backup(target_conn)

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import struct
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from hippocampus.storage.db import get_conn, get_ro_conn
 
 
-def pack(vector: list[float] | tuple[float, ...]) -> bytes:
+def pack(vector: Sequence[float]) -> bytes:
     """Pack a float vector as little-endian float32 bytes."""
     n = len(vector)
     return struct.pack(f"<{n}f", *vector)
@@ -18,7 +18,7 @@ def unpack(blob: bytes, dim: int) -> list[float]:
     return list(struct.unpack(f"<{dim}f", blob))
 
 
-def put(fragment_id: str, vector: list[float], *, model: str) -> None:
+def put(fragment_id: str, vector: Sequence[float], *, model: str) -> None:
     dim = len(vector)
     blob = pack(vector)
     with get_conn() as conn:
@@ -33,6 +33,26 @@ def put(fragment_id: str, vector: list[float], *, model: str) -> None:
                 created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             """,
             (fragment_id, blob, dim, model),
+        )
+
+
+def put_many(items: Sequence[tuple[str, Sequence[float], str]]) -> None:
+    """Pack and upsert multiple (fragment_id, vector, model) rows in one transaction."""
+    if not items:
+        return
+    rows = [(fid, pack(vec), len(vec), model) for fid, vec, model in items]
+    with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO fragment_embeddings (fragment_id, vector, dim, model)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(fragment_id) DO UPDATE SET
+                vector = excluded.vector,
+                dim = excluded.dim,
+                model = excluded.model,
+                created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            rows,
         )
 
 

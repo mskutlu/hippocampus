@@ -65,6 +65,29 @@ def upsert_for_fragment(fragment_id: str) -> bool:
         return False
 
 
+def _fetch_texts_for_ids(chunk_ids: list[str]) -> list[tuple[str, str]]:
+    """Batch-fetch (fragment_id, text_to_embed) preserving `chunk_ids` order."""
+    from types import SimpleNamespace
+
+    from hippocampus.storage.db import get_ro_conn
+
+    if not chunk_ids:
+        return []
+    texts_by_id: dict[str, str] = {}
+    with get_ro_conn() as conn:
+        for i in range(0, len(chunk_ids), 900):
+            sub = chunk_ids[i : i + 900]
+            placeholders = ",".join("?" * len(sub))
+            for r in conn.execute(
+                f"SELECT id, summary, content FROM fragments WHERE id IN ({placeholders})",
+                sub,
+            ).fetchall():
+                text = _text_for_fragment(SimpleNamespace(summary=r["summary"], content=r["content"]))
+                if text:
+                    texts_by_id[r["id"]] = text
+    return [(fid, texts_by_id[fid]) for fid in chunk_ids if fid in texts_by_id]
+
+
 def reindex(force: bool = False, batch: int = 64) -> dict:
     """Embed missing (or all if force) fragments. Returns a stats dict."""
     provider = load_provider()
@@ -83,10 +106,7 @@ def reindex(force: bool = False, batch: int = 64) -> dict:
 
     for i in range(0, total, batch):
         chunk_ids = target_ids[i : i + batch]
-        # Gather texts, skipping any that disappear mid-flight.
-        frags = [frag_store.get(fid) for fid in chunk_ids]
-        pairs = [(f.id, _text_for_fragment(f)) for f in frags if f is not None]
-        pairs = [(fid, t) for fid, t in pairs if t]
+        pairs = _fetch_texts_for_ids(chunk_ids)
         if not pairs:
             continue
         try:
@@ -95,13 +115,13 @@ def reindex(force: bool = False, batch: int = 64) -> dict:
             log.warning("batch embed failed: %s", e)
             errors += len(pairs)
             continue
-        for (fid, _), vec in zip(pairs, vectors):
-            try:
-                vstore.put(fid, vec, model=model)
-                embedded += 1
-            except Exception as e:  # noqa: BLE001
-                log.warning("store failed for %s: %s", fid, e)
-                errors += 1
+        items = [(fid, vec, model) for (fid, _), vec in zip(pairs, vectors)]
+        try:
+            vstore.put_many(items)
+            embedded += len(items)
+        except Exception as e:  # noqa: BLE001
+            log.warning("batch store failed: %s", e)
+            errors += len(items)
 
     return {
         "status": "ok",
@@ -113,33 +133,46 @@ def reindex(force: bool = False, batch: int = 64) -> dict:
     }
 
 
-_MATRIX_CACHE: dict[str, tuple[tuple[int, str], list[str], "object"]] = {}
+_MATRIX_CACHE: dict[
+    tuple[str, str],
+    tuple[tuple[int, str, int, int], list[str], "object"],
+] = {}
 
 
 def _matrix_for(model: str):
-    """(ids, normalized float32 matrix) for `model`, cached per process.
+    """(ids, normalized float32 matrix) for `model`, cached per (DB_PATH, model).
 
-    The cache key is (row count, newest created_at) so any put/delete since
-    the last call rebuilds it; the check is one cheap aggregate query.
+    The cache signature combines (row count, newest created_at, total byte
+    length, PRAGMA data_version) so both in-process and external writes
+    invalidate stale matrices.
     """
     import numpy as np
 
     from hippocampus.storage.db import get_ro_conn
 
+    cache_key = (str(config.DB_PATH), model)
     with get_ro_conn() as conn:
         sig_row = conn.execute(
-            "SELECT COUNT(*) AS n, COALESCE(MAX(created_at), '') AS t FROM fragment_embeddings WHERE model = ?",
+            "SELECT COUNT(*) AS n, COALESCE(MAX(created_at), '') AS t, "
+            "COALESCE(SUM(LENGTH(vector)), 0) AS bytes "
+            "FROM fragment_embeddings WHERE model = ?",
             (model,),
         ).fetchone()
-        sig = (int(sig_row["n"]), str(sig_row["t"]))
-        cached = _MATRIX_CACHE.get(model)
+        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        sig = (
+            int(sig_row["n"]),
+            str(sig_row["t"]),
+            int(sig_row["bytes"]),
+            data_version,
+        )
+        cached = _MATRIX_CACHE.get(cache_key)
         if cached and cached[0] == sig:
             return cached[1], cached[2]
         rows = conn.execute(
             "SELECT fragment_id, vector, dim FROM fragment_embeddings WHERE model = ?", (model,)
         ).fetchall()
     if not rows:
-        _MATRIX_CACHE[model] = (sig, [], None)
+        _MATRIX_CACHE[cache_key] = (sig, [], None)
         return [], None
     dim = int(rows[0]["dim"])
     ids = [r["fragment_id"] for r in rows if int(r["dim"]) == dim]
@@ -148,7 +181,7 @@ def _matrix_for(model: str):
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     mat /= norms
-    _MATRIX_CACHE[model] = (sig, ids, mat)
+    _MATRIX_CACHE[cache_key] = (sig, ids, mat)
     return ids, mat
 
 

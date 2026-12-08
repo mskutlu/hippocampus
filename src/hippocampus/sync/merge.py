@@ -3,7 +3,9 @@
 A fragment record is a plain dict with the `fragments` columns plus
 `tags` (list[str]). `updated_at` is the content timestamp (bumped only by
 content/summary/pinned/project/tag changes, not by boosts), so "newer
-updated_at wins" is a real edit-ordering rule. Dynamics fields merge
+updated_at wins" is a real edit-ordering rule. Tags follow the same rule:
+when `updated_at` strictly differs, the newer edit's tags win (so tag deletions
+propagate); when `updated_at` ties, tags are unioned. Dynamics fields merge
 monotonically: accessed/confidence/last_accessed_at take the max.
 
 Records from peers that predate the review gate carry no `review_state` /
@@ -16,13 +18,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from hippocampus.config import ARCHIVE_THRESHOLD
 from hippocampus.dynamics.outcomes import compress
 from hippocampus.storage.fragments import default_review_state
 
 CONTENT_FIELDS = (
     "content", "summary", "source_type", "source_ref", "pinned", "project", "review_state", "superseded_by",
 )
-ARCHIVE_THRESHOLD = 0.05
 
 
 def _ts(value: str | None) -> str:
@@ -72,11 +74,13 @@ def merge_fragment(
         out["tags"] = sorted(set(remote.get("tags") or []))
         return _with_review_defaults(out)
 
-    remote_newer = _ts(remote.get("updated_at")) > _ts(local.get("updated_at"))
+    local_ts = _ts(local.get("updated_at"))
+    remote_ts = _ts(remote.get("updated_at"))
+    remote_newer = remote_ts > local_ts
     base, other = (remote, local) if remote_newer else (local, remote)
     out = {k: base[k] if k in base else other.get(k) for k in CONTENT_FIELDS}
     out["id"] = local["id"]
-    out["updated_at"] = max(_ts(local.get("updated_at")), _ts(remote.get("updated_at"))) or None
+    out["updated_at"] = max(local_ts, remote_ts) or None
     out["created_at"] = min(
         [t for t in (_ts(local.get("created_at")), _ts(remote.get("created_at"))) if t] or [""]
     ) or None
@@ -92,7 +96,11 @@ def merge_fragment(
     else:
         flags = [t for t in (local.get("below_threshold_since"), remote.get("below_threshold_since")) if t]
         out["below_threshold_since"] = min(flags) if flags else None
-    out["tags"] = sorted(set(local.get("tags") or []) | set(remote.get("tags") or []))
+    if remote_ts != local_ts:
+        tags_raw = base["tags"] if "tags" in base else other.get("tags")
+        out["tags"] = sorted(set(tags_raw or []))
+    else:
+        out["tags"] = sorted(set(local.get("tags") or []) | set(remote.get("tags") or []))
     return _with_review_defaults(out)
 
 

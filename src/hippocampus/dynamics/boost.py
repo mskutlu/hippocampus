@@ -162,19 +162,20 @@ def _small_boost(
     current = frag_store.get(fragment_id)
     if current is None:
         return
-    new_conf = min(config.CONFIDENCE_MAX, current.confidence + delta)
+    actual_delta = delta * max(0.0, 1.0 - current.confidence)
+    new_conf = min(config.CONFIDENCE_MAX, current.confidence + actual_delta)
     if new_conf == current.confidence:
         return
+    below_flag: None | bool = None if new_conf >= config.ARCHIVE_THRESHOLD else False
     frag_store.update_fields(
         fragment_id,
         confidence=new_conf,
-        last_accessed_at=_utc_now(),
-        below_threshold_since=None,
+        below_threshold_since=below_flag,
     )
     feedback.log(
         fragment_id,
         "boost",
-        delta=delta,
+        delta=actual_delta,
         reason=context_tag,
         session_id=session_id,
     )
@@ -225,7 +226,16 @@ def apply_negative_feedback(
             feedback.log(fragment_id, "negative", delta=delta, reason=reason, session_id=session_id)
         return frag_store.get(fragment_id)
     new_conf = max(config.CONFIDENCE_MIN, current.confidence - config.FEEDBACK_DELTA)
-    updated = frag_store.update_fields(fragment_id, confidence=new_conf)
+    below_flag: str | bool = (
+        _utc_now()
+        if new_conf < config.ARCHIVE_THRESHOLD and current.below_threshold_since is None
+        else False
+    )
+    updated = frag_store.update_fields(
+        fragment_id,
+        confidence=new_conf,
+        below_threshold_since=below_flag,
+    )
     feedback.log(
         fragment_id,
         "negative",

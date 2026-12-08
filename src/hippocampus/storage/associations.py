@@ -71,16 +71,19 @@ def get_associated(fragment_id: str, limit: int = 10) -> list[tuple[str, float, 
     with get_ro_conn() as conn:
         rows = conn.execute(
             """
-            SELECT
-                CASE WHEN fragment_a = ? THEN fragment_b ELSE fragment_a END AS other,
-                weight,
-                co_accessed_count
-            FROM associations
-            WHERE fragment_a = ? OR fragment_b = ?
+            SELECT other, weight, co_accessed_count FROM (
+                SELECT fragment_b AS other, weight, co_accessed_count
+                FROM associations
+                WHERE fragment_a = ?
+                UNION ALL
+                SELECT fragment_a AS other, weight, co_accessed_count
+                FROM associations
+                WHERE fragment_b = ?
+            )
             ORDER BY weight DESC
             LIMIT ?
             """,
-            (fragment_id, fragment_id, fragment_id, limit),
+            (fragment_id, fragment_id, limit),
         ).fetchall()
     return [(r["other"], float(r["weight"]), int(r["co_accessed_count"])) for r in rows]
 

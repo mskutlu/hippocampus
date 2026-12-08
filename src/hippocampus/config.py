@@ -161,6 +161,11 @@ _DEFAULTS: dict[str, Any] = {
     "sync_url": None,                      # e.g. http://desktop.tailnet:7879
     "sync_token": None,                    # bearer token shared with the server
     "sync_server_token": None,             # server side; `hippo sync token` generates it
+    "sync_require_device_tokens": False,
+    "sync_e2e_key": None,
+    "recall_candidate_penalty": 0.5,
+    "recall_graph_boost": 0.15,
+    "recall_graph_hops": 1,
     "inferred_negation_enabled": True,     # auto-forget on negation
     "inferred_negation_window_turns": 2,   # only consider last N turns for the cite-target
     "observe_default_confidence": 0.30,    # hippo observe starts fragments here (vs 0.50)
@@ -200,13 +205,32 @@ _DEFAULTS: dict[str, Any] = {
 }
 
 
+_OPTIONAL_INT_KEYS = frozenset({"embedding_truncate_dim", "auto_end_idle_minutes"})
+_CONFIG_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
 def _load_file_config() -> dict[str, Any]:
-    if not _CONFIG_FILE.exists():
-        return {}
+    path_str = str(_CONFIG_FILE)
     try:
-        return json.loads(_CONFIG_FILE.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        st = _CONFIG_FILE.stat()
+    except FileNotFoundError:
+        for old_key in [k for k in _CONFIG_CACHE if k[0] == path_str]:
+            _CONFIG_CACHE.pop(old_key, None)
         return {}
+    cache_key = (path_str, st.st_mtime_ns, st.st_size)
+    cached = _CONFIG_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    try:
+        data = json.loads(_CONFIG_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    for old_key in [k for k in _CONFIG_CACHE if k[0] == path_str]:
+        _CONFIG_CACHE.pop(old_key, None)
+    _CONFIG_CACHE[cache_key] = data
+    return dict(data)
 
 
 def _env_override(key: str, default: Any) -> Any:
@@ -217,7 +241,22 @@ def _env_override(key: str, default: Any) -> Any:
         return default
     if isinstance(default, bool):
         return raw.lower() in {"1", "true", "yes", "on"}
-    if isinstance(default, int) or default is None:
+    if isinstance(default, float):
+        try:
+            return float(raw)
+        except ValueError:
+            return raw
+    if isinstance(default, int):
+        try:
+            return int(raw)
+        except ValueError:
+            return raw
+    if isinstance(default, (list, dict)):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+    if default is None and key in _OPTIONAL_INT_KEYS:
         try:
             return int(raw)
         except ValueError:
@@ -242,6 +281,14 @@ def set_setting(key: str, value: Any) -> None:
     data[key] = value
     _CONFIG_FILE.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     secure_file(_CONFIG_FILE)
+    path_str = str(_CONFIG_FILE)
+    for old_key in [k for k in _CONFIG_CACHE if k[0] == path_str]:
+        _CONFIG_CACHE.pop(old_key, None)
+    try:
+        st = _CONFIG_FILE.stat()
+        _CONFIG_CACHE[(path_str, st.st_mtime_ns, st.st_size)] = dict(data)
+    except OSError:
+        pass
 
 
 def all_settings() -> dict[str, Any]:
@@ -249,7 +296,7 @@ def all_settings() -> dict[str, Any]:
     return {k: get_setting(k) for k in _DEFAULTS}
 
 
-_SECRET_KEY = re.compile(r"token|secret|password|api_key", re.I)
+_SECRET_KEY = re.compile(r"token|secret|password|api_key|e2e_key", re.I)
 
 
 REDACTED_MARK = "…(redacted)"

@@ -27,6 +27,7 @@ import json
 import os
 import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,16 @@ _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 _remote_cache: dict[str, str | None] = {}
 _resolve_cache: dict[str, str | None] = {}
+_resolve_cache_stamp: tuple[str, int | None, int | None] | None = None
+
+
+def _projects_stamp() -> tuple[str, int | None, int | None]:
+    p = projects_path()
+    try:
+        st = p.stat()
+        return (str(p), st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return (str(p), None, None)
 
 
 def projects_path() -> Path:
@@ -64,11 +75,13 @@ def load() -> dict[str, dict[str, list[str]]]:
 
 
 def save(data: dict[str, dict[str, list[str]]]) -> Path:
+    global _resolve_cache_stamp
     config.ensure_dirs()
     path = projects_path()
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     config.secure_file(path)
     _resolve_cache.clear()
+    _resolve_cache_stamp = _projects_stamp()
     return path
 
 
@@ -187,9 +200,14 @@ def marker_project(cwd: str | Path) -> str | None:
 
 def resolve(cwd: str | Path | None = None) -> str | None:
     """Resolve the project for `cwd` (default: HIPPOCAMPUS_CWD / cwd)."""
+    global _resolve_cache_stamp
     env = (os.environ.get("HIPPOCAMPUS_PROJECT") or "").strip()
     if env:
         return validate_name(env)
+    stamp = _projects_stamp()
+    if stamp != _resolve_cache_stamp:
+        _resolve_cache.clear()
+        _resolve_cache_stamp = stamp
     raw = cwd or os.environ.get("HIPPOCAMPUS_WORKSPACE") or os.environ.get("HIPPOCAMPUS_CWD") or os.getcwd()
     try:
         path = Path(raw).resolve()
@@ -265,6 +283,10 @@ def backfill(*, dry_run: bool = True) -> dict[str, Any]:
         assigned[project] = assigned.get(project, 0) + 1
         updates.append((project, row["id"]))
     if not dry_run and updates:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         with get_conn() as conn:
-            conn.executemany("UPDATE fragments SET project = ? WHERE id = ?", updates)
+            conn.executemany(
+                "UPDATE fragments SET project = ?, updated_at = ? WHERE id = ?",
+                [(proj, now, fid) for proj, fid in updates],
+            )
     return {"dry_run": dry_run, "assigned": assigned, "unmatched": unmatched, "total": len(rows)}

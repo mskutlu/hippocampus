@@ -40,7 +40,49 @@ def test_older_remote_only_contributes_dynamics():
     local = _frag(content="mine", updated_at="2026-01-05T00:00:00.000Z", accessed=1, tags=["x"])
     remote = _frag(content="theirs", updated_at="2026-01-01T00:00:00.000Z", accessed=7, tags=["y"])
     out = merge.merge_fragment(local, remote)
-    assert out["content"] == "mine" and out["accessed"] == 7 and out["tags"] == ["x", "y"]
+    assert out["content"] == "mine" and out["accessed"] == 7 and out["tags"] == ["x"]
+
+
+def test_tags_union_on_tie_and_lww_on_newer():
+    # Equal updated_at unions tags from both devices
+    a = _frag(updated_at="2026-01-05T00:00:00.000Z", tags=["a", "b"])
+    b = _frag(updated_at="2026-01-05T00:00:00.000Z", tags=["b", "c"])
+    assert merge.merge_fragment(a, b)["tags"] == ["a", "b", "c"]
+    assert merge.merge_fragment(b, a)["tags"] == ["a", "b", "c"]
+
+    # Strictly newer edit's tags win, including deleting tags
+    older = _frag(updated_at="2026-01-05T00:00:00.000Z", tags=["stale", "keep"])
+    newer = _frag(updated_at="2026-01-06T00:00:00.000Z", tags=["keep"])
+    assert merge.merge_fragment(older, newer)["tags"] == ["keep"]
+    assert merge.merge_fragment(newer, older)["tags"] == ["keep"]
+
+    # Deleting all tags propagates when newer edit has tags=[]
+    cleared = _frag(updated_at="2026-01-07T00:00:00.000Z", tags=[])
+    assert merge.merge_fragment(older, cleared)["tags"] == []
+
+    # Legacy payload missing 'tags' falls back to the other side
+    no_tags_key = _frag(updated_at="2026-01-08T00:00:00.000Z")
+    del no_tags_key["tags"]
+    assert merge.merge_fragment(older, no_tags_key)["tags"] == ["keep", "stale"]
+
+
+def test_tag_deletion_converges_in_sqlite(hippo_env):
+    from hippocampus.storage import fragments as F
+    from hippocampus.sync import client
+
+    frag = F.create("tagged fact", summary="s", tags=["keep", "drop-me"])
+    F.update_fields(frag.id, remove_tags=["drop-me"])
+    ops = client.collect_ops("")
+    assert len(ops) == 1
+    assert ops[0]["payload"]["tags"] == ["keep"]
+
+    # Re-create the removed tag locally via a direct DB insert as if it had an older copy,
+    # then apply an older upsert (ignored) and a newer upsert with tags=["keep"] (removes "extra").
+    with client.get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO fragment_tags(fragment_id, tag) VALUES (?, ?)", (frag.id, "extra"))
+        conn.execute("UPDATE fragments SET updated_at = '2025-01-01T00:00:00.000000Z' WHERE id = ?", (frag.id,))
+    client.apply_ops([ops[0]])
+    assert F.get(frag.id).tags == ["keep"]
 
 
 def test_merge_is_commutative_on_dynamics_and_content():

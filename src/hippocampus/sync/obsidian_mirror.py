@@ -13,7 +13,9 @@ a `hippo pull` command if the user asks for it.
 
 from __future__ import annotations
 
+import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,11 @@ def _render(frag: dict[str, Any]) -> str:
         "created_at": frag.get("created_at"),
         "updated_at": frag.get("updated_at"),
         "pinned": bool(frag.get("pinned", False)),
+        "project": frag.get("project"),
+        "review_state": frag.get("review_state"),
+        "superseded_by": frag.get("superseded_by"),
+        "helped_count": int(frag.get("helped_count") or 0),
+        "hurt_count": int(frag.get("hurt_count") or 0),
         "source_type": frag.get("source_type", "manual"),
         "source_ref": frag.get("source_ref"),
         "tags": sorted(frag.get("tags", []) or []),
@@ -68,10 +75,14 @@ def write_fragment(frag: dict[str, Any]) -> Path:
     """Atomically write (or overwrite) a fragment's mirror file."""
     config.ensure_dirs()
     path = _path_for(frag["id"])
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.parent / f".{frag['id']}.{os.getpid()}.{threading.get_ident()}.tmp"
     rendered = _render(frag)
-    tmp.write_text(rendered, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.write_text(rendered, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return path
 
 
