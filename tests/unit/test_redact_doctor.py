@@ -62,3 +62,25 @@ def test_set_setting_refuses_redacted_value(hippo_env):
     with pytest.raises(ValueError):
         config.set_setting("sync_token", masked)
     assert config.get_setting("sync_token") == "real-secret-value"
+
+
+def test_doctor_claude_code_without_working_marker_and_non_darwin(hippo_env, monkeypatch):
+    import sys
+    from pathlib import Path
+    from hippocampus import config
+
+    config.set_setting("claude_code_plugin", True)
+    plugin_file = Path.home() / ".claude" / "plugins" / "installed_plugins.json"
+    plugin_file.parent.mkdir(parents=True, exist_ok=True)
+    plugin_file.write_text(json.dumps({"version": 2, "plugins": {"hippocampus@hippocampus": [{"scope": "user"}]}}))
+
+    claude_md = Path.home() / ".claude" / "CLAUDE.md"
+    claude_md.parent.mkdir(parents=True, exist_ok=True)
+    claude_md.write_text(f"{config.INJECTION_MARKER_START}\nhi\n{config.INJECTION_MARKER_END}\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    res = CliRunner().invoke(_cli(), ["doctor"])
+    claude_line = next(l for l in res.output.splitlines() if "Claude Code" in l)
+    assert claude_line.startswith("OK  ")
+    assert "working:n/a" in claude_line
+    assert "launchd plist" not in res.output

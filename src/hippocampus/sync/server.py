@@ -9,6 +9,7 @@ Tailscale or a TLS reverse proxy. Requires the `web` extra (FastAPI).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -81,6 +82,16 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS device_tokens (
+            device     TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+        )
+        """
+    )
 
 
 @contextmanager
@@ -104,6 +115,93 @@ def _connect(path: Path) -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _hash_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def add_device_token(path: Path, device: str) -> str:
+    """Issue (or rotate) a per-device bearer token, storing only its SHA-256 hash."""
+    dev = (device or "").strip()
+    if not dev:
+        raise ValueError("device must be non-empty")
+    tok = secrets.token_urlsafe(32)
+    now = _now()
+    with _connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO device_tokens(device, token_hash, created_at, revoked_at)
+            VALUES (?, ?, ?, NULL)
+            ON CONFLICT(device) DO UPDATE SET
+                token_hash = excluded.token_hash,
+                created_at = excluded.created_at,
+                revoked_at = NULL
+            """,
+            (dev, _hash_token(tok), now),
+        )
+    return tok
+
+
+def list_device_tokens(path: Path) -> list[dict[str, Any]]:
+    """Return metadata for all device tokens ordered by device (never exposes hashes)."""
+    with _connect(path) as conn:
+        rows = conn.execute(
+            "SELECT device, created_at, revoked_at FROM device_tokens ORDER BY device"
+        ).fetchall()
+    return [
+        {
+            "device": r["device"],
+            "created_at": r["created_at"],
+            "revoked_at": r["revoked_at"],
+            "active": r["revoked_at"] is None,
+        }
+        for r in rows
+    ]
+
+
+def revoke_device_token(path: Path, device: str) -> bool:
+    """Revoke an active device token; returns True if an active token was revoked."""
+    dev = (device or "").strip()
+    if not dev:
+        return False
+    now = _now()
+    with _connect(path) as conn:
+        cur = conn.execute(
+            "UPDATE device_tokens SET revoked_at = ? WHERE device = ? AND revoked_at IS NULL",
+            (now, dev),
+        )
+    return cur.rowcount > 0
+
+
+def authenticate_token(
+    path: Path,
+    raw_token: str,
+    shared_token: str,
+    *,
+    require_device_tokens: bool = False,
+) -> tuple[bool, str | None]:
+    """Validate a bearer token against active device tokens and (unless disabled) the shared token."""
+    if not raw_token:
+        return False, None
+    tok_hash = _hash_token(raw_token)
+    with _connect(path) as conn:
+        rows = conn.execute(
+            "SELECT device, token_hash FROM device_tokens WHERE revoked_at IS NULL"
+        ).fetchall()
+    matched_device: str | None = None
+    for row in rows:
+        if secrets.compare_digest(row["token_hash"], tok_hash):
+            matched_device = row["device"]
+    if matched_device is not None:
+        return True, matched_device
+    if not require_device_tokens and shared_token and secrets.compare_digest(raw_token, shared_token):
+        return True, None
+    return False, None
 
 
 def _touch_device(conn: sqlite3.Connection, device: str, *, push: bool = False, pull_seq: int | None = None) -> None:
@@ -175,17 +273,34 @@ def read_ops(path: Path, since: int, exclude_device: str, limit: int = PULL_CAP)
 def create_app(*, token: str | None = None, db_path: Path | None = None) -> "FastAPI":
     if not FASTAPI_AVAILABLE:
         raise RuntimeError("sync server needs the web extra: uv pip install -e '.[web]'")
-    expected = token or server_token()
+    if token is not None:
+        expected = token
+    elif config.get_setting("sync_require_device_tokens"):
+        expected = (os.environ.get("HIPPOCAMPUS_SYNC_TOKEN") or config.get_setting("sync_server_token") or "").strip()
+    else:
+        expected = server_token()
     path = db_path or oplog_path()
     backfill_devices(path)
     app = FastAPI(title="Hippocampus sync", docs_url=None, redoc_url=None, openapi_url=None)
 
-    def _authorized(authorization: str | None) -> bool:
-        return bool(authorization and secrets.compare_digest(authorization, f"Bearer {expected}"))
+    def _authenticate_header(authorization: str | None) -> tuple[bool, str | None]:
+        if not authorization or not authorization.startswith("Bearer "):
+            return False, None
+        raw_tok = authorization[7:]
+        if not raw_tok:
+            return False, None
+        return authenticate_token(
+            path,
+            raw_tok,
+            expected,
+            require_device_tokens=bool(config.get_setting("sync_require_device_tokens")),
+        )
 
-    def auth(authorization: str | None = Header(default=None)) -> None:
-        if not _authorized(authorization):
+    def auth(authorization: str | None = Header(default=None)) -> str | None:
+        ok, bound_device = _authenticate_header(authorization)
+        if not ok:
             raise HTTPException(status_code=401, detail="unauthorized")
+        return bound_device
 
     @app.get("/v1/health")
     def health(authorization: str | None = Header(default=None)) -> dict:
@@ -197,14 +312,15 @@ def create_app(*, token: str | None = None, db_path: Path | None = None) -> "Fas
             "head_seq": int(head),
             "devices": len(devices),
         }
-        if _authorized(authorization):
+        ok, _ = _authenticate_header(authorization)
+        if ok:
             resp["device_status"] = [
                 {**d, "behind": int(head) - int(d.get("last_pull_seq") or 0)} for d in devices
             ]
         return resp
 
-    @app.post("/v1/push", dependencies=[Depends(auth)])
-    async def push(request: Request) -> dict:
+    @app.post("/v1/push")
+    async def push(request: Request, bound_device: str | None = Depends(auth)) -> dict:
         cl = request.headers.get("content-length")
         if cl is not None:
             try:
@@ -221,6 +337,8 @@ def create_app(*, token: str | None = None, db_path: Path | None = None) -> "Fas
             raise HTTPException(status_code=400, detail="invalid json") from exc
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="device and ops required")
+        if bound_device is not None and body.get("device") != bound_device:
+            raise HTTPException(status_code=403, detail="device token mismatch")
         device = str(body.get("device") or "").strip()
         ops = body.get("ops") or []
         if not device or not isinstance(ops, list):
@@ -230,8 +348,14 @@ def create_app(*, token: str | None = None, db_path: Path | None = None) -> "Fas
         seq = append_ops(path, device, ops) if ops else 0
         return {"accepted": len(ops), "seq": seq}
 
-    @app.get("/v1/pull", dependencies=[Depends(auth)])
-    def pull(since: int = Query(default=0, ge=0), device: str = Query(...)) -> dict:
+    @app.get("/v1/pull")
+    def pull(
+        since: int = Query(default=0, ge=0),
+        device: str = Query(...),
+        bound_device: str | None = Depends(auth),
+    ) -> dict:
+        if bound_device is not None and device != bound_device:
+            raise HTTPException(status_code=403, detail="device token mismatch")
         ops, next_seq, more = read_ops(path, since, device)
         return {"ops": ops, "next_seq": next_seq, "more": more}
 

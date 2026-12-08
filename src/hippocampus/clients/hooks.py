@@ -124,7 +124,7 @@ def _build_claude_format_entries(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"bash {start_path} {client}",
+                        "command": f'bash "{start_path}" {client}',
                         "timeout": 10,
                         "tag": HOOK_TAG,
                     }
@@ -137,7 +137,7 @@ def _build_claude_format_entries(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"bash {submit_path} {client}",
+                        "command": f'bash "{submit_path}" {client}',
                         "timeout": 30,
                         "tag": HOOK_TAG,
                     }
@@ -152,7 +152,7 @@ def _build_claude_format_entries(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"bash {post_compaction_path} {client}",
+                        "command": f'bash "{post_compaction_path}" {client}',
                         "timeout": 15,
                         "tag": HOOK_TAG,
                     }
@@ -179,10 +179,10 @@ def _build_claude_format_entries(
 def _build_cursor_entries(client: str, start_path: Path, submit_path: Path) -> dict[str, Any]:
     return {
         "sessionStart": [
-            {"command": f"bash {start_path} {client}", "timeout": 10, "tag": HOOK_TAG}
+            {"command": f'bash "{start_path}" {client}', "timeout": 10, "tag": HOOK_TAG}
         ],
         "beforeSubmitPrompt": [
-            {"command": f"bash {submit_path} {client}", "timeout": 10, "tag": HOOK_TAG}
+            {"command": f'bash "{submit_path}" {client}', "timeout": 10, "tag": HOOK_TAG}
         ],
     }
 
@@ -279,7 +279,7 @@ def _build_a2a_guard_entries(client: str, guard_path: Path) -> dict[str, Any]:
     busy so channel pushes wait). No-op unless a2a is in use."""
     def entry(event: str, timeout: int) -> list[dict[str, Any]]:
         return [{"matcher": "", "hooks": [
-            {"type": "command", "command": f"bash {guard_path} {event} {client}", "timeout": timeout, "tag": HOOK_TAG}
+            {"type": "command", "command": f'bash "{guard_path}" {event} {client}', "timeout": timeout, "tag": HOOK_TAG}
         ]}]
     return {"PreToolUse": entry("pretooluse", 5), "Stop": entry("stop", 5), "UserPromptSubmit": entry("prompt", 5)}
 
@@ -329,14 +329,14 @@ def _build_antigravity_entry(client: str, start_path: Path, pre_inv_path: Path) 
         "SessionStart": [
             {
                 "type": "command",
-                "command": f"bash {start_path} {client}",
+                "command": f'bash "{start_path}" {client}',
                 "timeout": 10,
             }
         ],
         "PreInvocation": [
             {
                 "type": "command",
-                "command": f"bash {pre_inv_path} {client}",
+                "command": f'bash "{pre_inv_path}" {client}',
                 "timeout": 30,
             }
         ],

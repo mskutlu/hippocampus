@@ -33,8 +33,14 @@ ALLOWED_MCP = frozenset({
     "inbox", "reply", "list_agents", "get_progress", "log_progress",
 })
 READ_TOOLS = {"Read": "file_path", "Grep": "path", "Glob": "path", "LS": "path"}
-SECRET_HOME_DIRS = (".ssh", ".aws", ".config/gh", ".gnupg", ".netrc", ".hippocampus")
-SECRET_NAMES = (".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "credentials*", "*secret*")
+SECRET_HOME_DIRS = (
+    ".ssh", ".aws", ".config/gh", ".gnupg", ".netrc", ".hippocampus",
+    ".kube", ".docker", ".npmrc", ".pypirc", ".git-credentials", ".claude", ".cursor", ".codex",
+)
+SECRET_NAMES = (
+    ".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "credentials*", "*secret*",
+    "*.p12", "*.pfx", "*.jks", "*token*", "*password*",
+)
 
 
 def session_key(session_id: str) -> str:
@@ -119,7 +125,10 @@ def decide(
     home: Path | None = None,
 ) -> str | None:
     """Deny reason for this tool call during a peer turn, or None (no decision: normal permission flow)."""
-    if not turn or peer_policy == "act":
+    if not turn:
+        return None
+    effective_policy = "answer" if turn.get("policy") == "answer" else peer_policy
+    if effective_policy == "act":
         return None
     if tool_name.startswith("mcp__"):
         server, _, tool = tool_name[len("mcp__"):].partition("__")

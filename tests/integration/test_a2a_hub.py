@@ -77,3 +77,51 @@ def test_oversize_413(hippo_env, tmp_path, monkeypatch):
 def test_sync_routes_unchanged_when_enabled(hippo_env, tmp_path, monkeypatch):
     c = _app(tmp_path, monkeypatch)
     assert c.get("/v1/pull", params={"device": "d"}, headers=AUTH).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_async_inbox_wakes_immediately_on_send(hippo_env, tmp_path, monkeypatch):
+    import asyncio
+    from hippocampus.sync import server
+
+    monkeypatch.setenv("HIPPOCAMPUS_A2A_ENABLED", "1")
+    monkeypatch.delenv("HIPPOCAMPUS_A2A_DB", raising=False)
+    app = server.create_app(token="tok", db_path=tmp_path / "srv" / "sync.db")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        t0 = time.monotonic()
+        poll_task = asyncio.create_task(
+            ac.get("/v1/a2a/inbox", params={"address": "claude-code@mac/cc-1", "wait": 20}, headers=AUTH)
+        )
+        await asyncio.sleep(0.15)
+        send_resp = await ac.post("/v1/a2a/send", json=BODY, headers=AUTH)
+        assert send_resp.status_code == 200
+        inbox_resp = await poll_task
+        elapsed = time.monotonic() - t0
+    assert inbox_resp.status_code == 200
+    assert [m["msg_id"] for m in inbox_resp.json()["messages"]] == ["m1"]
+    assert elapsed < 2.0
+
+
+def test_device_token_enforces_sender_device_on_send(hippo_env, tmp_path, monkeypatch):
+    from hippocampus.sync import server
+
+    monkeypatch.setenv("HIPPOCAMPUS_A2A_ENABLED", "1")
+    monkeypatch.delenv("HIPPOCAMPUS_A2A_DB", raising=False)
+    sync_db = tmp_path / "srv" / "sync.db"
+    app = server.create_app(token="tok", db_path=sync_db)
+    c = TestClient(app)
+
+    dev_tok = server.add_device_token(sync_db, "mac")
+    dev_auth = {"Authorization": f"Bearer {dev_tok}"}
+
+    ok = c.post("/v1/a2a/send", json={**BODY, "from": "codex@mac/s1", "msg_id": "m-ok"}, headers=dev_auth)
+    assert ok.status_code == 200
+
+    bad = c.post("/v1/a2a/send", json={**BODY, "from": "codex@other/s1", "msg_id": "m-bad"}, headers=dev_auth)
+    assert bad.status_code == 403 and "sender device mismatch" in bad.json()["detail"]
+
+    assert server.revoke_device_token(sync_db, "mac") is True
+    revoked = c.post("/v1/a2a/send", json={**BODY, "from": "codex@mac/s1", "msg_id": "m-rev"}, headers=dev_auth)
+    assert revoked.status_code == 401

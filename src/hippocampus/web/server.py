@@ -15,11 +15,11 @@ import secrets
 import webbrowser
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
+from urllib.parse import urlparse
 
 try:
     from fastapi import Body, FastAPI, HTTPException, Header, Query, Request
-    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import FileResponse, JSONResponse, Response
     from fastapi.staticfiles import StaticFiles
     from pydantic import BaseModel, Field
@@ -37,6 +37,23 @@ log = logging.getLogger("hippocampus.web")
 
 CSRF_TOKEN = secrets.token_urlsafe(32)
 MAX_REQUEST_BYTES = 1_000_000
+_RESTRICTED_CONFIG_KEYS = frozenset({
+    "a2a_peer_policy",
+    "a2a_enabled",
+    "sync_url",
+    "sync_token",
+    "sync_server_token",
+    "sync_e2e_key",
+    "sync_require_device_tokens",
+})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -96,8 +113,47 @@ def _require_token(request: "Request", x_hippo_token: str | None) -> None:
     # Allow /api/csrf so the UI can fetch the token on first load.
     if request.url.path == "/api/csrf":
         return
-    if x_hippo_token != CSRF_TOKEN:
+    if not secrets.compare_digest(x_hippo_token or "", CSRF_TOKEN):
         raise HTTPException(status_code=403, detail="invalid X-Hippo-Token")
+
+
+def _parse_host(raw: str | None) -> str:
+    """Extract lowercase hostname from a Host/netloc header, or '' if malformed."""
+    val = (raw or "").strip().lower()
+    if not val or any(ch in val for ch in ("@", "/", "\\", "?", "#", " ", "\t", "\r", "\n")):
+        return ""
+    if val.startswith("["):
+        end = val.find("]")
+        if end == -1:
+            return ""
+        host = val[1:end]
+        rest = val[end + 1 :]
+        if rest and not (rest.startswith(":") and len(rest) > 1 and rest[1:].isdigit()):
+            return ""
+        return host
+    if val.count(":") == 1:
+        host, port = val.split(":", 1)
+        if not port.isdigit():
+            return ""
+        return host
+    if ":" in val:
+        try:
+            from ipaddress import ip_address
+
+            ip_address(val)
+            return val
+        except ValueError:
+            return ""
+    return val
+
+
+def _apply_security_headers(response: "Response") -> "Response":
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = _CSP_HEADER
+    return response
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -111,12 +167,20 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def create_app() -> "FastAPI":
+def create_app(allowed_hosts: Iterable[str] | None = None) -> "FastAPI":
     if not FASTAPI_AVAILABLE:
         raise RuntimeError(
             "FastAPI is not installed. "
             "Run `uv pip install -e '.[web]'` to enable the web UI."
         )
+
+    allowed = set(_LOOPBACK_HOSTS) | {"testserver"}
+    if allowed_hosts:
+        for h in allowed_hosts:
+            parsed = _parse_host(h)
+            if parsed:
+                allowed.add(parsed)
+    _allowed_hosts = frozenset(allowed)
 
     app = FastAPI(title="Hippocampus", version=__version__)
 
@@ -124,21 +188,50 @@ def create_app() -> "FastAPI":
 
     @app.middleware("http")
     async def auth_and_log(request: Request, call_next):
+        host_header = (request.headers.get("host") or "").strip().lower()
+        parsed_host = _parse_host(host_header)
+        if not parsed_host or parsed_host not in _allowed_hosts:
+            return _apply_security_headers(
+                JSONResponse(status_code=403, content={"detail": "invalid Host header"})
+            )
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if origin is not None:
+                parsed_origin = urlparse(origin)
+                origin_netloc = parsed_origin.netloc.lower()
+                origin_host = _parse_host(origin_netloc)
+                if (
+                    parsed_origin.scheme not in ("http", "https")
+                    or not origin_host
+                    or origin_netloc != host_header
+                ):
+                    return _apply_security_headers(
+                        JSONResponse(status_code=403, content={"detail": "cross-origin request rejected"})
+                    )
         content_length = request.headers.get("content-length")
         if content_length:
             try:
                 if int(content_length) > MAX_REQUEST_BYTES:
-                    return JSONResponse(status_code=413, content={"detail": "request body too large"})
+                    return _apply_security_headers(
+                        JSONResponse(status_code=413, content={"detail": "request body too large"})
+                    )
             except ValueError:
-                return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
+                return _apply_security_headers(
+                    JSONResponse(status_code=400, content={"detail": "invalid content-length"})
+                )
         try:
             _require_token(request, request.headers.get("X-Hippo-Token"))
         except HTTPException as e:
-            return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+            return _apply_security_headers(
+                JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+            )
+        raw = await request.body()
+        if len(raw) > MAX_REQUEST_BYTES:
+            return _apply_security_headers(
+                JSONResponse(status_code=413, content={"detail": "request body too large"})
+            )
         response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Cache-Control"] = "no-store"
+        _apply_security_headers(response)
         log.info("%s %s -> %s", request.method, request.url.path, response.status_code)
         return response
 
@@ -320,12 +413,15 @@ def create_app() -> "FastAPI":
         return {
             "path": str(config.config_path()),
             "settings": config.redacted(config.all_settings()),
+            "restricted_keys": sorted(_RESTRICTED_CONFIG_KEYS),
         }
 
     @app.post("/api/config")
     def api_config_set(body: ConfigBody = Body(...)) -> dict:
         if body.key not in config._DEFAULTS:
             raise HTTPException(status_code=422, detail="unknown setting")
+        if body.key in _RESTRICTED_CONFIG_KEYS:
+            raise HTTPException(status_code=403, detail="setting cannot be modified via web UI")
         try:
             config.set_setting(body.key, body.value)
         except ValueError as exc:
@@ -403,7 +499,7 @@ def run(
         raise ValueError("Hippocampus web UI only binds to loopback addresses")
     tools._ensure_bootstrapped()
 
-    app = create_app()
+    app = create_app(allowed_hosts=(host,))
     log.info("serving Hippocampus web UI on http://%s:%d  (token=%s...)", host, port, CSRF_TOKEN[:8])
     if open_browser:
         webbrowser.open(f"http://{host}:{port}/")

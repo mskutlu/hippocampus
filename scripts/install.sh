@@ -93,6 +93,25 @@ fi
 echo "==> [3/6] Initialising runtime..."
 HIPPOCAMPUS_HOME="$HIPPO_HOME" HIPPOCAMPUS_VAULT="$HIPPO_VAULT" "$HIPPO_BIN" init >/dev/null
 
+_render_template() {
+    local src="$1"
+    local dst="$2"
+    shift 2
+    local py
+    py="$(dirname "$HIPPO_BIN")/python"
+    [[ -x "$py" ]] || py="python3"
+    "$py" -c '
+import pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+text = src.read_text(encoding="utf-8")
+for pair in sys.argv[3:]:
+    key, value = pair.split("=", 1)
+    text = text.replace(key, value)
+dst.parent.mkdir(parents=True, exist_ok=True)
+dst.write_text(text, encoding="utf-8")
+' "$src" "$dst" "$@"
+}
+
 # ---------------------------------------------------------------------------
 # 4. Install periodic jobs (platform-specific)
 # ---------------------------------------------------------------------------
@@ -104,12 +123,11 @@ case "$PLATFORM" in
         for name in daemon inject archive; do
             src="$REPO_ROOT/scripts/com.hippocampus.${name}.plist.template"
             dst="$LAUNCH_AGENTS_DIR/com.hippocampus.${name}.plist"
-            sed \
-                -e "s|__HIPPO_BIN__|$HIPPO_BIN|g" \
-                -e "s|__HIPPO_HOME__|$HIPPO_HOME|g" \
-                -e "s|__HIPPO_VAULT__|$HIPPO_VAULT|g" \
-                -e "s|__HIPPO_LOG_DIR__|$LOG_DIR|g" \
-                "$src" > "$dst"
+            _render_template "$src" "$dst" \
+                "__HIPPO_BIN__=$HIPPO_BIN" \
+                "__HIPPO_HOME__=$HIPPO_HOME" \
+                "__HIPPO_VAULT__=$HIPPO_VAULT" \
+                "__HIPPO_LOG_DIR__=$LOG_DIR"
             echo "    wrote  $dst"
         done
         UID_NUM="$(id -u)"
@@ -172,21 +190,19 @@ HIPPOCAMPUS_HOME="$HIPPO_HOME" HIPPOCAMPUS_VAULT="$HIPPO_VAULT" "$HIPPO_BIN" inj
 if [[ "$SYNC_SERVER" == "1" ]]; then
     echo "==> [5b] Installing sync server (host=$SYNC_HOST port=$SYNC_PORT)..."
     uv pip install -e '.[web]' --quiet
-    SYNC_TOKEN="$(HIPPOCAMPUS_HOME="$HIPPO_HOME" "$HIPPO_BIN" sync token --show 2>/dev/null || true)"
-    if [[ -z "$SYNC_TOKEN" ]]; then
-        SYNC_TOKEN="$(HIPPOCAMPUS_HOME="$HIPPO_HOME" "$HIPPO_BIN" sync token)"
+    if ! HIPPOCAMPUS_HOME="$HIPPO_HOME" "$HIPPO_BIN" sync token --show >/dev/null 2>&1; then
+        HIPPOCAMPUS_HOME="$HIPPO_HOME" "$HIPPO_BIN" sync token >/dev/null
     fi
     case "$PLATFORM" in
         macos)
             dst="$HOME/Library/LaunchAgents/com.hippocampus.sync-server.plist"
-            sed \
-                -e "s|__HIPPO_BIN__|$HIPPO_BIN|g" \
-                -e "s|__HIPPO_HOME__|$HIPPO_HOME|g" \
-                -e "s|__HIPPO_VAULT__|$HIPPO_VAULT|g" \
-                -e "s|__HIPPO_LOG_DIR__|$LOG_DIR|g" \
-                -e "s|__SYNC_HOST__|$SYNC_HOST|g" \
-                -e "s|__SYNC_PORT__|$SYNC_PORT|g" \
-                "$REPO_ROOT/scripts/com.hippocampus.sync-server.plist.template" > "$dst"
+            _render_template "$REPO_ROOT/scripts/com.hippocampus.sync-server.plist.template" "$dst" \
+                "__HIPPO_BIN__=$HIPPO_BIN" \
+                "__HIPPO_HOME__=$HIPPO_HOME" \
+                "__HIPPO_VAULT__=$HIPPO_VAULT" \
+                "__HIPPO_LOG_DIR__=$LOG_DIR" \
+                "__SYNC_HOST__=$SYNC_HOST" \
+                "__SYNC_PORT__=$SYNC_PORT"
             launchctl bootout "gui/$(id -u)/com.hippocampus.sync-server" 2>/dev/null || true
             # bootstrap right after bootout can fail with I/O error 5 while
             # launchd tears the old job down; retry briefly.
@@ -204,13 +220,12 @@ if [[ "$SYNC_SERVER" == "1" ]]; then
         linux)
             mkdir -p "$HOME/.config/systemd/user"
             dst="$HOME/.config/systemd/user/hippocampus-sync.service"
-            sed \
-                -e "s|__HIPPO_BIN__|$HIPPO_BIN|g" \
-                -e "s|__HIPPO_HOME__|$HIPPO_HOME|g" \
-                -e "s|__HIPPO_VAULT__|$HIPPO_VAULT|g" \
-                -e "s|__SYNC_HOST__|$SYNC_HOST|g" \
-                -e "s|__SYNC_PORT__|$SYNC_PORT|g" \
-                "$REPO_ROOT/scripts/hippocampus-sync.service.template" > "$dst"
+            _render_template "$REPO_ROOT/scripts/hippocampus-sync.service.template" "$dst" \
+                "__HIPPO_BIN__=$HIPPO_BIN" \
+                "__HIPPO_HOME__=$HIPPO_HOME" \
+                "__HIPPO_VAULT__=$HIPPO_VAULT" \
+                "__SYNC_HOST__=$SYNC_HOST" \
+                "__SYNC_PORT__=$SYNC_PORT"
             systemctl --user daemon-reload && systemctl --user enable --now hippocampus-sync.service \
                 && echo "    enabled hippocampus-sync.service" \
                 || echo "    systemd --user unavailable; run: $HIPPO_BIN sync serve --host $SYNC_HOST --port $SYNC_PORT"
@@ -220,9 +235,12 @@ if [[ "$SYNC_SERVER" == "1" ]]; then
             ;;
     esac
     echo ""
-    echo "    Sync server token (set on every device):"
+    echo "    Sync server configured. On each client device:"
     echo "      hippo config set sync_url http://<this-host>:$SYNC_PORT"
-    echo "      hippo config set sync_token $SYNC_TOKEN"
+    echo "      # Copy sync_server_token from this server's $HIPPO_HOME/config.json"
+    echo "      # (or run \`hippo sync token --show\` on the server), then either:"
+    echo "      #   export HIPPO_SYNC_TOKEN=\"<token>\""
+    echo "      #   or set \"sync_token\" in ~/.hippocampus/config.json (chmod 600)"
     echo "      hippo config set sync_enabled true"
     echo "      hippo sync"
     echo ""

@@ -10,8 +10,15 @@ from hippocampus.wiki import log as wiki_log
 from hippocampus.wiki import naming, projects, storage
 
 
+MAX_INGEST_BYTES = 5 * 1024 * 1024
+
+
 def _read_source(path: str) -> tuple[str, str]:
     p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"source path is not a regular file: {path}")
+    if p.stat().st_size > MAX_INGEST_BYTES:
+        raise ValueError(f"source file exceeds {MAX_INGEST_BYTES} bytes: {path}")
     text = p.read_text(encoding="utf-8")
     return p.name, text
 
@@ -90,26 +97,39 @@ def ingest(raw_path: str, *, project: str | None = None, dry_run: bool = False, 
         status="current",
         source_ids=[src.id],
     )
+    topic_path = naming.path_for_page("topic", "Ingested Sources")
+    existing_topic = storage.get_page_by_path(p.id, topic_path)
+    bullet = f"- [[{source_page.path[:-3]}|{title}]]"
+    if existing_topic is not None:
+        base_md = existing_topic.markdown.rstrip("\n")
+        if bullet not in base_md.splitlines():
+            topic_md = f"{base_md}\n{bullet}\n"
+        else:
+            topic_md = f"{base_md}\n"
+        topic_sources = list(dict.fromkeys([*existing_topic.sources, src.id]))
+    else:
+        topic_md = (
+            "# Ingested Sources\n\n"
+            "This topic collects sources ingested into the project wiki.\n\n"
+            f"{bullet}\n"
+        )
+        topic_sources = [src.id]
     topic_page = storage.upsert_page(
         p.id,
         page_type="topic",
         title="Ingested Sources",
-        markdown=(
-            "# Ingested Sources\n\n"
-            "This topic collects sources ingested into the project wiki.\n\n"
-            f"- [[{source_page.path[:-3]}|{title}]]\n"
-        ),
+        markdown=topic_md,
         frontmatter={
             "title": "Ingested Sources",
             "type": "topic",
             "project": p.project_key,
             "status": "current",
-            "sources": [src.id],
+            "sources": topic_sources,
             "tags": ["topic", "sources"],
             "summary": "Sources ingested into this wiki.",
         },
         status="current",
-        source_ids=[src.id],
+        source_ids=topic_sources,
     )
     storage.append_log(
         p.id,

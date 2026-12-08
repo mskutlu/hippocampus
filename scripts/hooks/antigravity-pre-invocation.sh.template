@@ -141,7 +141,7 @@ detect_hippo_context
     fi
 
     if [[ -n "$PROMPT" ]] && hippo_available; then
-        HIPPOCAMPUS_CLIENT="$CLIENT" HIPPOCAMPUS_TRANSCRIPT_PROMPT_LOGGED="$PROMPT_LOGGED" "$HIPPO_BIN" progress log ask "$PROMPT" --client "$CLIENT" >/dev/null 2>&1 || true
+        HIPPOCAMPUS_CLIENT="$CLIENT" HIPPOCAMPUS_TRANSCRIPT_PROMPT_LOGGED="$PROMPT_LOGGED" "$HIPPO_BIN" progress log ask --client "$CLIENT" -- "$PROMPT" >/dev/null 2>&1 || true
     fi
 
     if [[ -n "$FULL_PROMPT_FILE" && -s "$FULL_PROMPT_FILE" ]] && hippo_available; then

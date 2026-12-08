@@ -178,3 +178,90 @@ def test_web_host_must_be_loopback(hippo_env):
     assert _is_loopback_host("localhost")
     assert not _is_loopback_host("0.0.0.0")
     assert not _is_loopback_host("192.168.1.10")
+
+
+def test_host_header_rebinding_protection(web_client):
+    client, _ = web_client
+
+    assert client.get("/api/stats", headers={"Host": "evil.com"}).status_code == 403
+    assert client.get("/api/stats", headers={"Host": "evil.com:7878"}).status_code == 403
+    assert client.get("/api/stats", headers={"Host": "evil.com@localhost"}).status_code == 403
+    assert client.get("/api/stats", headers={"Host": "localhost:7878"}).status_code == 200
+    assert client.get("/api/stats", headers={"Host": "127.0.0.1:7878"}).status_code == 200
+    assert client.get("/api/stats", headers={"Host": "[::1]:7878"}).status_code == 200
+
+
+def test_origin_header_blocks_cross_origin_mutations(web_client):
+    client, token = web_client
+
+    evil = client.post(
+        "/api/fragments",
+        json={"content": "evil"},
+        headers={**_hdr(token), "Origin": "https://evil.com"},
+    )
+    null_origin = client.post(
+        "/api/fragments",
+        json={"content": "evil"},
+        headers={**_hdr(token), "Origin": "null"},
+    )
+    cross_port = client.post(
+        "/api/fragments",
+        json={"content": "evil"},
+        headers={**_hdr(token), "Host": "127.0.0.1:7878", "Origin": "http://localhost:3000"},
+    )
+    same_origin = client.post(
+        "/api/fragments",
+        json={"content": "good"},
+        headers={**_hdr(token), "Host": "localhost:7878", "Origin": "http://localhost:7878"},
+    )
+    assert evil.status_code == 403
+    assert null_origin.status_code == 403
+    assert cross_port.status_code == 403
+    assert same_origin.status_code == 200
+
+
+def test_restricted_config_keys_return_403(web_client):
+    client, token = web_client
+
+    for key in ("sync_token", "a2a_peer_policy", "a2a_enabled", "sync_url", "sync_e2e_key"):
+        r = client.post(
+            "/api/config",
+            json={"key": key, "value": "x"},
+            headers=_hdr(token),
+        )
+        assert r.status_code == 403, f"expected 403 for {key}, got {r.status_code}"
+
+
+def test_chunked_oversized_body_returns_413(web_client):
+    client, token = web_client
+
+    def chunks():
+        yield b'{"content": "'
+        yield b"a" * 1_000_050
+        yield b'"}'
+
+    r = client.post("/api/fragments", content=chunks(), headers=_hdr(token))
+    assert r.status_code == 413
+
+
+def test_security_headers_present(web_client):
+    client, _ = web_client
+    r = client.get("/api/stats")
+    assert r.status_code == 200
+    assert r.headers.get("X-Frame-Options") == "DENY"
+    csp = r.headers.get("Content-Security-Policy", "")
+    assert "default-src 'self'" in csp
+    assert "connect-src 'self'" in csp
+
+
+def test_index_html_triage_tab_and_safe_settings(web_client):
+    client, _ = web_client
+    r = client.get("/")
+    assert r.status_code == 200
+    html = r.text
+    assert "'triage'" in html
+    assert 'type="button"' in html
+    assert "showError(" in html
+    assert "JSON.stringify" in html
+    for unsafe in ('onclick="openFragment', 'onclick="triageAct', 'onclick="saveSetting', 'onclick="togglePin'):
+        assert unsafe not in html

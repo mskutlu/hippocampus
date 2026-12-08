@@ -350,7 +350,8 @@ def _similar_fragments(
         if load_provider() is None:
             return None
         if threshold is None:
-            threshold = float(config.get_setting("remember_similar_threshold") or 0.85)
+            raw_threshold = config.get_setting("remember_similar_threshold")
+            threshold = 0.85 if raw_threshold is None else float(raw_threshold)
         pool = frag_store.ids_in_scope(frag.project, "project") if allowed_ids is None else allowed_ids
         allowed = set(pool or ())
         allowed.discard(frag.id)
@@ -1012,7 +1013,14 @@ def end_progress(
         return {"rotated": False, "reason": "no_active_session", "client": client_name}
 
     entries = ledger_store.current_entries(sid)
-    wiki_log_result = _append_session_summary_to_wiki(sid, client_name, entries, summary) if entries else None
+    wiki_log_result = None
+    if entries:
+        from hippocampus.wiki import projects as wiki_projects, storage as wiki_storage
+
+        if bool(config.get_setting("wiki_enabled")) or (
+            wiki_storage.get_project_by_key(wiki_projects.derive_project_key()) is not None
+        ):
+            wiki_log_result = _append_session_summary_to_wiki(sid, client_name, entries, summary)
     stored_fragment: dict | None = None
     if distill_to_fragment:
         if not entries:

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,7 @@ from typing import Any, Iterator
 from ulid import ULID
 
 from hippocampus import config
+from hippocampus.storage.wal import enable_wal
 
 MAX_CONTENT_BYTES = 16 * 1024
 PRESENCE_SECONDS = 600
@@ -76,7 +78,8 @@ CREATE TABLE IF NOT EXISTS a2a_peer_turn (
     hop         INTEGER NOT NULL,
     started_at  TEXT NOT NULL,
     trust       TEXT,
-    origin      TEXT
+    origin      TEXT,
+    policy      TEXT
 );
 -- Claude Code user turn in progress (UserPromptSubmit .. Stop): channel pushes wait for it to end
 CREATE TABLE IF NOT EXISTS a2a_busy (session_key TEXT PRIMARY KEY, started_at TEXT NOT NULL);
@@ -111,9 +114,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+_INITIALIZED_DBS: set[tuple[str, int]] = set()
+_INIT_LOCK = threading.Lock()
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """Additive columns for a2a.db files created before them."""
-    for table, cols in (("a2a_messages", ("claimed_by", "claimed_at", "auto")), ("a2a_peer_turn", ("trust", "origin")), ("a2a_presence", ("responder",))):
+    for table, cols in (("a2a_messages", ("claimed_by", "claimed_at", "auto")), ("a2a_peer_turn", ("trust", "origin", "policy")), ("a2a_presence", ("responder",))):
         have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
         for col in cols:
             if col not in have:
@@ -124,16 +131,28 @@ def _migrate(conn: sqlite3.Connection) -> None:
                         raise
 
 
+def _ensure_initialized(conn: sqlite3.Connection, path: Path) -> None:
+    """Initialize schema and additive migrations once per DB file inode."""
+    key = (str(path.resolve()), path.stat().st_ino)
+    if key in _INITIALIZED_DBS:
+        return
+    with _INIT_LOCK:
+        if key in _INITIALIZED_DBS:
+            return
+        conn.executescript(_SCHEMA)
+        _migrate(conn)
+        conn.commit()
+        _INITIALIZED_DBS.add(key)
+
+
 @contextmanager
 def connect(path: Path) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 10000")
-        conn.executescript(_SCHEMA)
-        _migrate(conn)
+        enable_wal(conn)
+        _ensure_initialized(conn, path)
         conn.execute("BEGIN IMMEDIATE")  # serialises the limit checks with the insert
         try:
             yield conn
@@ -144,6 +163,22 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
     finally:
         conn.close()
     config.secure_file(path)
+
+
+@contextmanager
+def connect_ro(path: Path) -> Iterator[sqlite3.Connection]:
+    """Read-only connection: skips BEGIN IMMEDIATE and chmod on every read."""
+    if not path.exists():
+        with connect(path):
+            pass
+    conn = sqlite3.connect(path, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        _ensure_initialized(conn, path)
+        yield conn
+    finally:
+        conn.close()
 
 
 def base_address(address: str) -> str:
@@ -277,6 +312,30 @@ def _fetch(conn, address: str, since: int, responder: bool = False) -> list[dict
     return [_msg_dict(r) for r in rows]
 
 
+def inbox_once(
+    path: Path,
+    address: str,
+    since: int = 0,
+    *,
+    responder: bool = False,
+    touch_presence: bool = True,
+) -> dict[str, Any]:
+    """Single-shot fetch of undelivered messages for `address` (optionally updating presence)."""
+    if not ADDRESS_RE.match(address or ""):
+        raise A2AError(400, f"bad address: {address!r}")
+    with connect(path) as conn:
+        if touch_presence:
+            conn.execute(
+                "INSERT INTO a2a_presence(address, last_seen, responder) VALUES (?, ?, ?) "
+                "ON CONFLICT(address) DO UPDATE SET last_seen = excluded.last_seen, responder = excluded.responder",
+                (address, _now(), "1" if responder else None),
+            )
+        msgs = [] if _is_paused(conn) else _fetch(conn, address, since, responder)
+        for m in msgs:
+            _audit(conn, "deliver", msg_id=m["msg_id"], sender=m["from"], recipient=address, thread_id=m["thread_id"], hop=m["hop"])
+    return {"messages": msgs, "cursor": msgs[-1]["seq"] if msgs else since}
+
+
 def inbox(path: Path, address: str, since: int = 0, wait: int = 0, responder: bool = False) -> dict[str, Any]:
     """Undelivered messages for `address`; long-polls up to `wait` seconds. `responder`: the caller is its device's
     A2A responder session (recorded with presence)."""
@@ -285,19 +344,10 @@ def inbox(path: Path, address: str, since: int = 0, wait: int = 0, responder: bo
     deadline = time.monotonic() + max(0, min(int(wait), 25))
     first = True
     while True:
-        with connect(path) as conn:
-            if first:
-                conn.execute(
-                    "INSERT INTO a2a_presence(address, last_seen, responder) VALUES (?, ?, ?) "
-                    "ON CONFLICT(address) DO UPDATE SET last_seen = excluded.last_seen, responder = excluded.responder",
-                    (address, _now(), "1" if responder else None),
-                )
-                first = False
-            msgs = [] if _is_paused(conn) else _fetch(conn, address, since, responder)
-            for m in msgs:
-                _audit(conn, "deliver", msg_id=m["msg_id"], sender=m["from"], recipient=address, thread_id=m["thread_id"], hop=m["hop"])
-        if msgs or time.monotonic() >= deadline:
-            return {"messages": msgs, "cursor": msgs[-1]["seq"] if msgs else since}
+        res = inbox_once(path, address, since, responder=responder, touch_presence=first)
+        first = False
+        if res["messages"] or time.monotonic() >= deadline:
+            return res
         time.sleep(0.5)  # shortcut: sqlite polling, fine for a handful of agents
 
 
@@ -316,7 +366,7 @@ def ack(path: Path, address: str, msg_ids: list[str]) -> int:
 
 
 def agents(path: Path) -> list[dict[str, Any]]:
-    with connect(path) as conn:
+    with connect_ro(path) as conn:
         rows = conn.execute(
             "SELECT address, last_seen, responder FROM a2a_presence WHERE last_seen > ? ORDER BY address", (_ago(PRESENCE_SECONDS),)
         ).fetchall()
@@ -324,7 +374,7 @@ def agents(path: Path) -> list[dict[str, Any]]:
 
 
 def audit(path: Path, limit: int = 100) -> list[dict[str, Any]]:
-    with connect(path) as conn:
+    with connect_ro(path) as conn:
         rows = conn.execute("SELECT * FROM a2a_audit ORDER BY id DESC LIMIT ?", (max(1, min(limit, 1000)),)).fetchall()
     return [dict(r) for r in rows]
 
@@ -355,16 +405,23 @@ def local_mark_shown(path: Path, msg_id: str) -> None:
 
 
 def local_recent(path: Path, address: str, limit: int = 20) -> list[dict[str, Any]]:
-    with connect(path) as conn:
+    with connect_ro(path) as conn:
         rows = conn.execute(
             "SELECT * FROM a2a_inbox WHERE address = ? ORDER BY received_at DESC LIMIT ?", (address, limit)
         ).fetchall()
-        conn.execute("UPDATE a2a_inbox SET shown_at = COALESCE(shown_at, ?) WHERE address = ?", (_now(), address))
+    unshown = [r["msg_id"] for r in rows if r["shown_at"] is None]
+    if unshown:
+        now = _now()
+        with connect(path) as conn:
+            conn.executemany(
+                "UPDATE a2a_inbox SET shown_at = COALESCE(shown_at, ?) WHERE msg_id = ?",
+                [(now, mid) for mid in unshown],
+            )
     return [dict(r) for r in rows]
 
 
 def local_get(path: Path, address: str, msg_id: str) -> dict[str, Any] | None:
-    with connect(path) as conn:
+    with connect_ro(path) as conn:
         row = conn.execute("SELECT * FROM a2a_inbox WHERE address = ? AND msg_id = ?", (address, msg_id)).fetchone()
     return dict(row) if row else None
 
@@ -391,13 +448,13 @@ def quarantine_add(path: Path, *, session_key: str, client: str, turn: dict[str,
 
 
 def quarantine_list(path: Path) -> list[dict[str, Any]]:
-    with connect(path) as conn:
+    with connect_ro(path) as conn:
         rows = conn.execute("SELECT * FROM quarantined_fragments ORDER BY created_at").fetchall()
     return [{**dict(r), "args": json.loads(r["args"])} for r in rows]
 
 
 def quarantine_get(path: Path, qid: str) -> dict[str, Any] | None:
-    with connect(path) as conn:
+    with connect_ro(path) as conn:
         row = conn.execute("SELECT * FROM quarantined_fragments WHERE id = ?", (qid,)).fetchone()
     return {**dict(row), "args": json.loads(row["args"])} if row else None
 

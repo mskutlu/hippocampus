@@ -30,14 +30,23 @@ def _write_if_changed(path: Path, text: str) -> bool:
     return True
 
 
+def _resolve_export_path(root_resolved: Path, page_path: str) -> Path:
+    """Resolve `page_path` inside `root_resolved`, rejecting directory traversal."""
+    out_resolved = (root_resolved / page_path).resolve()
+    if not out_resolved.is_relative_to(root_resolved):
+        raise ValueError(f"path escapes export root: {page_path}")
+    return out_resolved
+
+
 def materialize(project: WikiProject) -> dict:
     if not project.export_root:
         return {"ok": False, "reason": "missing_export_root", "written_paths": []}
     root = Path(project.export_root)
     workspace.ensure_dirs(str(root))
+    root_resolved = root.resolve()
     written: list[str] = []
     for page in storage.list_pages(project.id):
-        out = root / page.path
+        out = _resolve_export_path(root_resolved, page.path)
         if _write_if_changed(out, _render_page(page)):
             written.append(str(out))
     return {"ok": True, "project": project.to_dict(), "export_root": str(root), "written_paths": written}
@@ -46,10 +55,10 @@ def materialize(project: WikiProject) -> dict:
 def drift(project: WikiProject) -> list[dict]:
     if not project.export_root:
         return []
-    root = Path(project.export_root)
+    root_resolved = Path(project.export_root).resolve()
     issues: list[dict] = []
     for page in storage.list_pages(project.id):
-        path = root / page.path
+        path = _resolve_export_path(root_resolved, page.path)
         if not path.exists():
             continue
         exported = path.read_text(encoding="utf-8")

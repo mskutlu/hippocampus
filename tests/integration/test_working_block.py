@@ -106,6 +106,7 @@ def test_end_progress_forces_wiki_log_with_lessons(hippo_env, tmp_path, monkeypa
     workspace.mkdir()
     monkeypatch.setenv("HIPPOCAMPUS_CLIENT", "codex")
     monkeypatch.setenv("HIPPOCAMPUS_CWD", str(workspace))
+    monkeypatch.setenv("HIPPO_WIKI_ENABLED", "1")
 
     tools.log_progress(kind="ask", content="Improve project closeout logging")
     tools.log_progress(kind="decision", content="Prefer the existing wiki log over a new store")
@@ -120,3 +121,20 @@ def test_end_progress_forces_wiki_log_with_lessons(hippo_env, tmp_path, monkeypa
     assert "Closeout logging added" in out["wiki_log"]["page"]["markdown"]
     assert "Lessons Learned" in out["wiki_log"]["page"]["markdown"]
     assert "Prefer the existing wiki log over a new store" in out["wiki_log"]["page"]["markdown"]
+
+
+def test_end_progress_skips_wiki_auto_init_when_disabled(hippo_env, tmp_path, monkeypatch):
+    from hippocampus.mcp import tools
+
+    workspace = tmp_path / "repo-disabled"
+    workspace.mkdir()
+    monkeypatch.setenv("HIPPOCAMPUS_CLIENT", "codex")
+    monkeypatch.setenv("HIPPOCAMPUS_CWD", str(workspace))
+    monkeypatch.setenv("HIPPO_WIKI_ENABLED", "0")
+
+    tools.log_progress(kind="ask", content="Do regular work without wiki")
+    tools.log_progress(kind="done", content="Done without wiki")
+
+    out = tools.end_progress(summary="Regular closeout")
+    assert out["rotated"] is True
+    assert out["wiki_log"] is None

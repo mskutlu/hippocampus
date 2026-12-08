@@ -132,6 +132,23 @@
     white-space: pre-wrap;
   }
   #graph-status { margin-top: 10px; }
+  #error-banner {
+    margin: 0 0 16px 0;
+    padding: 10px 14px;
+    background: rgba(248, 81, 73, 0.14);
+    border: 1px solid var(--bad);
+    border-radius: 6px;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  #error-banner[hidden] { display: none; }
+  #error-banner .msg { flex: 1; white-space: pre-wrap; word-break: break-word; }
+  .cfg-status { min-width: 70px; font-size: 12px; }
+  .cfg-status.ok { color: var(--good); }
+  .cfg-status.err { color: var(--bad); }
+  input[disabled] { opacity: 0.6; cursor: not-allowed; }
   @media (max-width: 700px) {
     nav { overflow-x: auto; padding: 0 8px; }
     nav button { padding: 10px 12px; }
@@ -156,6 +173,10 @@
   <button data-tab="settings">Settings</button>
 </nav>
 <main>
+  <div id="error-banner" role="alert" hidden>
+    <span class="msg" id="error-banner-msg"></span>
+    <button type="button" class="act" id="error-banner-close">Dismiss</button>
+  </div>
   <section id="tab-dashboard">
     <div class="panel">
       <h2>Stats</h2>
@@ -311,14 +332,43 @@ async function getToken() {
   const r = await fetch('/api/csrf'); const j = await r.json();
   TOKEN = j.token; return TOKEN;
 }
+const RESTRICTED_SETTINGS_FALLBACK = new Set([
+  'a2a_peer_policy', 'a2a_enabled',
+  'sync_url', 'sync_token', 'sync_server_token', 'sync_e2e_key', 'sync_require_device_tokens',
+]);
+function showError(msg) {
+  const banner = document.getElementById('error-banner');
+  const text = document.getElementById('error-banner-msg');
+  text.textContent = String(msg || 'Request failed');
+  banner.hidden = false;
+}
+function clearError() {
+  document.getElementById('error-banner').hidden = true;
+  document.getElementById('error-banner-msg').textContent = '';
+}
+document.getElementById('error-banner-close').addEventListener('click', clearError);
 async function api(path, { method = 'GET', body = null } = {}) {
   spin(true);
-  const headers = { 'Content-Type': 'application/json' };
-  if (method !== 'GET') headers['X-Hippo-Token'] = await getToken();
-  const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
-  spin(false);
-  if (!r.ok) { const t = await r.text(); throw new Error(t); }
-  return r.json();
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (method !== 'GET') headers['X-Hippo-Token'] = await getToken();
+    const r = await fetch(path, { method, headers, body: body !== null ? JSON.stringify(body) : null });
+    if (!r.ok) {
+      const t = await r.text();
+      let msg = t || `HTTP ${r.status}`;
+      try {
+        const parsed = JSON.parse(t);
+        if (parsed && parsed.detail) msg = String(parsed.detail);
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return await r.json();
+  } catch (err) {
+    showError(err?.message || String(err));
+    throw err;
+  } finally {
+    spin(false);
+  }
 }
 function spin(on) { document.getElementById('spin').classList.toggle('on', on); }
 
@@ -327,7 +377,7 @@ document.querySelectorAll('nav button').forEach(btn => {
     document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     const tab = btn.dataset.tab;
-    ['dashboard', 'fragments', 'graph', 'working', 'feedback', 'settings'].forEach(t => {
+    ['dashboard', 'fragments', 'triage', 'graph', 'working', 'feedback', 'settings'].forEach(t => {
       document.getElementById(`tab-${t}`).hidden = t !== tab;
     });
     if (tab === 'fragments') loadFragments();
@@ -370,7 +420,7 @@ async function loadDashboard() {
   const tbody = document.querySelector('#top-table tbody');
   tbody.innerHTML = top.fragments.map(f => {
     const { tags, pin } = renderFragmentCell(f);
-    return `<tr onclick="openFragment('${f.id}')" style="cursor:pointer">
+    return `<tr data-action="open-fragment" data-id="${escapeHtml(f.id)}" style="cursor:pointer">
       <td>${f.confidence.toFixed(2)}</td>
       <td>${escapeHtml(f.summary || f.content.slice(0,80))}</td>
       <td>${tags}</td>
@@ -388,7 +438,7 @@ async function runRecall() {
   if (res.count === 0) { out.innerHTML = '<em>no hits</em>'; return; }
   out.innerHTML = `<div class="mono">semantic_weight=${res.semantic_weight}, semantic_available=${res.semantic_available}</div>
     <table style="margin-top:8px"><thead><tr><th>fts#</th><th>sem#</th><th>cos</th><th>conf</th><th>summary</th></tr></thead><tbody>${
-    res.fragments.map(f => `<tr onclick="openFragment('${f.id}')" style="cursor:pointer">
+    res.fragments.map(f => `<tr data-action="open-fragment" data-id="${escapeHtml(f.id)}" style="cursor:pointer">
       <td class="hit-score">${f.scores?.fts_rank ?? '—'}</td>
       <td class="hit-score">${f.scores?.semantic_rank ?? '—'}</td>
       <td class="hit-score">${f.scores?.semantic ?? '—'}</td>
@@ -411,7 +461,7 @@ async function loadFragments() {
   const tbody = document.querySelector('#frag-table tbody');
   tbody.innerHTML = res.fragments.map(f => {
     const { tags, pin } = renderFragmentCell(f);
-    return `<tr onclick="openFragment('${f.id}')" style="cursor:pointer">
+    return `<tr data-action="open-fragment" data-id="${escapeHtml(f.id)}" style="cursor:pointer">
       <td>${f.confidence.toFixed(2)}</td>
       <td>${f.accessed}</td>
       <td>${escapeHtml(f.project || '')}</td>
@@ -432,11 +482,11 @@ async function loadTriage() {
       <td>${f.pinned ? '📌' : ''}</td>
       <td>${(f.size / 1024).toFixed(1)}k</td>
       <td>${days(f.created_at)}</td>
-      <td onclick="openFragment('${f.id}')" style="cursor:pointer">${escapeHtml(f.summary || f.id)}</td>
+      <td data-action="open-fragment" data-id="${escapeHtml(f.id)}" style="cursor:pointer">${escapeHtml(f.summary || f.id)}</td>
       <td>
-        ${f.pinned ? `<button class="act" onclick="triageAct('${f.id}','unpin')">Unpin</button>` : ''}
-        <button class="act" onclick="triageAct('${f.id}','mark')">Not useful</button>
-        <button class="act danger" onclick="triageAct('${f.id}','delete')">Forget</button>
+        ${f.pinned ? `<button type="button" class="act" data-action="triage-unpin" data-id="${escapeHtml(f.id)}">Unpin</button>` : ''}
+        <button type="button" class="act" data-action="triage-mark" data-id="${escapeHtml(f.id)}">Not useful</button>
+        <button type="button" class="act danger" data-action="triage-delete" data-id="${escapeHtml(f.id)}">Forget</button>
       </td>
     </tr>`).join('') || '<tr><td colspan="7"><em>no fragments</em></td></tr>';
 }
@@ -807,9 +857,9 @@ async function openFragment(id) {
     <pre style="white-space:pre-wrap">${escapeHtml(f.content)}</pre>
     <hr style="margin:12px 0; border-color:var(--border)" />
     <div class="row">
-      <button class="act" onclick="togglePin('${f.id}', ${!f.pinned})">${f.pinned ? 'Unpin' : 'Pin'}</button>
-      <button class="act" onclick="doForget('${f.id}')">Forget</button>
-      <button class="act danger" onclick="doDelete('${f.id}')">Delete</button>
+      <button type="button" class="act" data-action="toggle-pin" data-id="${escapeHtml(f.id)}" data-pin="${!f.pinned}">${f.pinned ? 'Unpin' : 'Pin'}</button>
+      <button type="button" class="act" data-action="forget" data-id="${escapeHtml(f.id)}">Forget</button>
+      <button type="button" class="act danger" data-action="delete" data-id="${escapeHtml(f.id)}">Delete</button>
     </div>
     <h4 style="margin-top:16px">Associations</h4>
     <table><thead><tr><th>other</th><th>weight</th><th>co-accessed</th></tr></thead><tbody>${assocRows}</tbody></table>
@@ -868,29 +918,73 @@ async function loadFeedback() {
   }).join('') || '<tr><td colspan="5"><em>no events</em></td></tr>';
 }
 
+function formatSettingValue(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
 async function loadSettings() {
   const cfg = await api('/api/config');
   const emb = await api('/api/embeddings/stats');
+  const restricted = new Set(cfg.restricted_keys || RESTRICTED_SETTINGS_FALLBACK);
   const form = document.getElementById('cfg-form');
-  form.innerHTML = Object.entries(cfg.settings).map(([k, v]) => `
+  form.innerHTML = Object.entries(cfg.settings).map(([k, v]) => {
+    const isRestricted = restricted.has(k);
+    const valType = v !== null && typeof v === 'object' ? 'json' : typeof v;
+    return `
     <div class="row" style="margin-bottom:8px">
       <label style="width:200px">${escapeHtml(k)}</label>
-      <input type="text" value="${escapeHtml(v === null ? '' : String(v))}" data-key="${escapeHtml(k)}" />
-      <button class="act" onclick="saveSetting('${k}')">Save</button>
-    </div>
-  `).join('') + `<div class="mono" style="margin-top:8px">${escapeHtml(cfg.path)}</div>`;
+      <input type="text" value="${escapeHtml(formatSettingValue(v))}" data-key="${escapeHtml(k)}" data-value-type="${escapeHtml(valType)}" ${isRestricted ? 'disabled readonly title="Restricted setting: modify via CLI (hippo config set)"' : ''} />
+      ${isRestricted
+        ? '<span class="tag">read-only (CLI only)</span>'
+        : `<button type="button" class="act" data-action="save-setting" data-key="${escapeHtml(k)}">Save</button><span class="mono cfg-status" data-status-for="${escapeHtml(k)}"></span>`}
+    </div>`;
+  }).join('') + `<div class="mono" style="margin-top:8px">${escapeHtml(cfg.path)}</div>`;
   document.getElementById('emb-stats').innerHTML = `
     <div>Embedded: <strong>${emb.embedded}/${emb.total_fragments}</strong> (${(emb.coverage * 100).toFixed(1)}%)</div>
     <div>Model: <code>${escapeHtml(emb.model || '—')}</code> · dim=${emb.dim || '—'} · provider=${emb.provider_available ? 'available' : '<span class="pinned">unavailable</span>'}</div>
   `;
 }
 async function saveSetting(key) {
-  const v = document.querySelector(`[data-key="${key}"]`).value;
+  const form = document.getElementById('cfg-form');
+  const input = [...form.querySelectorAll('input[data-key]')].find(el => el.dataset.key === key);
+  const statusEl = [...form.querySelectorAll('[data-status-for]')].find(el => el.dataset.statusFor === key);
+  if (!input || input.disabled) return;
+  const setStatus = (msg, ok) => {
+    if (!statusEl) return;
+    statusEl.textContent = msg;
+    statusEl.classList.toggle('ok', ok === true);
+    statusEl.classList.toggle('err', ok === false);
+  };
+  const v = input.value;
+  const trimmed = v.trim();
   let parsed = v;
-  try { parsed = JSON.parse(v); } catch(_) {}
-  if (v === '') parsed = null;
-  await api('/api/config', { method: 'POST', body: { key, value: parsed } });
-  loadSettings();
+  if (v === '') {
+    parsed = null;
+  } else if (input.dataset.valueType === 'json' || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      parsed = JSON.parse(v);
+    } catch (_) {
+      const msg = `Invalid JSON for ${key}`;
+      setStatus(msg, false);
+      showError(msg);
+      return;
+    }
+  } else {
+    try { parsed = JSON.parse(v); } catch (_) {}
+  }
+  try {
+    await api('/api/config', { method: 'POST', body: { key, value: parsed } });
+    await loadSettings();
+    const refreshedStatus = [...document.getElementById('cfg-form').querySelectorAll('[data-status-for]')].find(el => el.dataset.statusFor === key);
+    if (refreshedStatus) {
+      refreshedStatus.textContent = 'saved';
+      refreshedStatus.classList.add('ok');
+    }
+  } catch (err) {
+    setStatus(err?.message || 'save failed', false);
+  }
 }
 async function reindex(force) {
   const res = await api('/api/embeddings/reindex', { method: 'POST', body: { force } });
@@ -900,14 +994,46 @@ async function reindex(force) {
 
 function escapeHtml(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
+['top-table', 'recall-out', 'frag-table'].forEach(id => {
+  document.getElementById(id).addEventListener('click', event => {
+    const target = event.target.closest('[data-action="open-fragment"]');
+    if (target?.dataset.id) openFragment(target.dataset.id).catch(() => {});
+  });
+});
+document.getElementById('triage-table').addEventListener('click', event => {
+  const target = event.target.closest('[data-action]');
+  if (!target) return;
+  const { action, id } = target.dataset;
+  if (!id) return;
+  if (action === 'open-fragment') openFragment(id).catch(() => {});
+  else if (action === 'triage-unpin') triageAct(id, 'unpin').catch(() => {});
+  else if (action === 'triage-mark') triageAct(id, 'mark').catch(() => {});
+  else if (action === 'triage-delete') triageAct(id, 'delete').catch(() => {});
+});
+document.getElementById('drawer-body').addEventListener('click', event => {
+  const target = event.target.closest('[data-action]');
+  if (!target) return;
+  const { action, id, pin } = target.dataset;
+  if (!id) return;
+  if (action === 'toggle-pin') togglePin(id, pin === 'true').catch(() => {});
+  else if (action === 'forget') doForget(id).catch(() => {});
+  else if (action === 'delete') doDelete(id).catch(() => {});
+});
+const cfgForm = document.getElementById('cfg-form');
+cfgForm.addEventListener('submit', event => event.preventDefault());
+cfgForm.addEventListener('click', event => {
+  const target = event.target.closest('[data-action="save-setting"]');
+  if (target?.dataset.key) saveSetting(target.dataset.key);
+});
+
 document.getElementById('host').textContent = location.host;
 getToken().then(loadDashboard).then(() => {
   setInterval(() => {
     const activeTab = document.querySelector('nav button.active').dataset.tab;
-    if (activeTab === 'dashboard') loadDashboard();
-    else if (activeTab === 'working') loadProgress();
+    if (activeTab === 'dashboard') loadDashboard().catch(() => {});
+    else if (activeTab === 'working') loadProgress().catch(() => {});
   }, 30000);
-});
+}).catch(err => showError(err?.message || String(err)));
 </script>
 </body>
 </html>

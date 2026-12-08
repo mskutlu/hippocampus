@@ -107,7 +107,7 @@ fi
     fi
 
     if [[ -n "$PROMPT" && -x "$HIPPO_BIN" ]]; then
-        HIPPOCAMPUS_CLIENT="$CLIENT" HIPPOCAMPUS_TRANSCRIPT_PROMPT_LOGGED="$PROMPT_LOGGED" "$HIPPO_BIN" progress log ask "$PROMPT" --client "$CLIENT" >/dev/null 2>&1 || true
+        HIPPOCAMPUS_CLIENT="$CLIENT" HIPPOCAMPUS_TRANSCRIPT_PROMPT_LOGGED="$PROMPT_LOGGED" "$HIPPO_BIN" progress log ask --client "$CLIENT" -- "$PROMPT" >/dev/null 2>&1 || true
     fi
 
     # V9 G5 — auto-remember on "remember / always / never / add to rules / …" triggers.

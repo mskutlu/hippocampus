@@ -115,11 +115,11 @@ def doctor() -> None:
     for spec in CLIENTS:
         rules_text = spec.rules_path.read_text(encoding="utf-8") if spec.rules_path.exists() else ""
         long_ok = config.INJECTION_MARKER_START in rules_text
-        working_ok = config.WORKING_MARKER_START in rules_text
+        working_ok = (config.WORKING_MARKER_START in rules_text) if spec.rules_working_block else True
         plugin_mode = spec.name == "claude-code" and bool(config.get_setting("claude_code_plugin"))
         mcp_ok = mcp_cfg.claude_code_plugin_installed() if plugin_mode else mcp_cfg.is_registered(spec)
         badge_long = OK_MARK if long_ok else MISS_MARK
-        badge_work = OK_MARK if working_ok else MISS_MARK
+        badge_work = (OK_MARK if working_ok else MISS_MARK) if spec.rules_working_block else "n/a"
         badge_mcp = OK_MARK if mcp_ok else MISS_MARK
         if plugin_mode:
             badge_mcp = "plugin" if mcp_ok else f"{MISS_MARK} (plugin not installed)"
@@ -128,11 +128,12 @@ def doctor() -> None:
         (ok if target == "ok" else warn).append(line)
 
     # Launchd agent (macOS only)
-    plist_path = Path.home() / "Library" / "LaunchAgents" / "com.hippocampus.daemon.plist"
-    if plist_path.exists():
-        ok.append(f"launchd plist OK at {plist_path}")
-    else:
-        warn.append("launchd plist MISSING (run scripts/install.sh to install)")
+    if sys.platform == "darwin":
+        plist_path = Path.home() / "Library" / "LaunchAgents" / "com.hippocampus.daemon.plist"
+        if plist_path.exists():
+            ok.append(f"launchd plist OK at {plist_path}")
+        else:
+            warn.append("launchd plist MISSING (run scripts/install.sh to install)")
 
     # Settings snapshot
     settings = config.all_settings()
@@ -645,6 +646,45 @@ def sync_serve_cmd(host: str, port: int) -> None:
         sync_server.run(host=host, port=port)
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+@sync_group.group("device")
+def sync_device_group() -> None:
+    """Manage per-device bearer tokens on the sync server."""
+
+
+@sync_device_group.command("add")
+@click.argument("device")
+def sync_device_add_cmd(device: str) -> None:
+    """Issue or rotate a bearer token for DEVICE."""
+    _bootstrap()
+    from hippocampus.sync import server as sync_server
+
+    try:
+        tok = sync_server.add_device_token(sync_server.oplog_path(), device)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({"device": device, "token": tok}, indent=2))
+
+
+@sync_device_group.command("list")
+def sync_device_list_cmd() -> None:
+    """List registered per-device tokens."""
+    _bootstrap()
+    from hippocampus.sync import server as sync_server
+
+    click.echo(json.dumps(sync_server.list_device_tokens(sync_server.oplog_path()), indent=2))
+
+
+@sync_device_group.command("revoke")
+@click.argument("device")
+def sync_device_revoke_cmd(device: str) -> None:
+    """Revoke the bearer token for DEVICE."""
+    _bootstrap()
+    from hippocampus.sync import server as sync_server
+
+    ok = sync_server.revoke_device_token(sync_server.oplog_path(), device)
+    click.echo(json.dumps({"device": device, "revoked": ok}, indent=2))
 
 
 @cli.group(name="project")

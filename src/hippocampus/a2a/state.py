@@ -14,7 +14,14 @@ from hippocampus import a2a
 from hippocampus.a2a import store
 
 
-def begin_peer_turn(session_key: str, msg: dict[str, Any], path: Path | None = None, trust: str = "unknown", origin: str = "auto") -> None:
+def begin_peer_turn(
+    session_key: str,
+    msg: dict[str, Any],
+    path: Path | None = None,
+    trust: str = "unknown",
+    origin: str = "auto",
+    policy: str | None = None,
+) -> None:
     """`trust` (channel.trust_for) is stored so the hook-side guard can word its deny without a network call. `origin` ("auto"|"user"):
     "user" (inbox() in a user-started turn) never overrides a fresh turn's origin; "auto" (a push) always writes "auto"."""
     sender = msg.get("from") or msg.get("sender") or ""
@@ -23,8 +30,8 @@ def begin_peer_turn(session_key: str, msg: dict[str, Any], path: Path | None = N
         if origin == "user" and old and a2a.turn_fresh(old["started_at"]):
             origin = old["origin"] or "auto"
         conn.execute(
-            "INSERT OR REPLACE INTO a2a_peer_turn(session_key, msg_id, sender, thread_id, hop, started_at, trust, origin) VALUES (?,?,?,?,?,?,?,?)",
-            (session_key, msg["msg_id"], sender, msg["thread_id"], int(msg.get("hop") or 0), store._now(), trust, origin),
+            "INSERT OR REPLACE INTO a2a_peer_turn(session_key, msg_id, sender, thread_id, hop, started_at, trust, origin, policy) VALUES (?,?,?,?,?,?,?,?,?)",
+            (session_key, msg["msg_id"], sender, msg["thread_id"], int(msg.get("hop") or 0), store._now(), trust, origin, policy),
         )
 
 

@@ -288,3 +288,59 @@ def test_push_rejects_oversized_payload(hippo_env, tmp_path, monkeypatch, server
         headers={"Authorization": f"Bearer {TOKEN}"},
     )
     assert r.status_code == 413
+
+
+def test_per_device_tokens_dual_mode_and_revocation(hippo_env, tmp_path, monkeypatch):
+    from hippocampus.sync import server as sync_server
+
+    sync_db = tmp_path / "server" / "sync.db"
+    app = sync_server.create_app(token=TOKEN, db_path=sync_db)
+    client = TestClient(app)
+
+    tok_a = sync_server.add_device_token(sync_db, "dev-a")
+    tok_b = sync_server.add_device_token(sync_db, "dev-b")
+    listed = sync_server.list_device_tokens(sync_db)
+    assert [d["device"] for d in listed] == ["dev-a", "dev-b"]
+    assert all(d["active"] is True and "token_hash" not in d for d in listed)
+
+    h_a = {"Authorization": f"Bearer {tok_a}"}
+    h_b = {"Authorization": f"Bearer {tok_b}"}
+    h_shared = {"Authorization": f"Bearer {TOKEN}"}
+
+    # Matching device token succeeds on push, pull, and health.
+    op = {"entity": "fragment", "entity_id": "f1", "op": "upsert", "payload": {"id": "f1", "content": "hi"}}
+    assert client.post("/v1/push", json={"device": "dev-a", "ops": [op]}, headers=h_a).status_code == 200
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-b"}, headers=h_b).json()["ops"][0]["entity_id"] == "f1"
+    health = client.get("/v1/health", headers=h_a).json()
+    assert "device_status" in health
+
+    # Mismatched device returns 403 on push and pull.
+    assert client.post("/v1/push", json={"device": "dev-b", "ops": []}, headers=h_a).status_code == 403
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-b"}, headers=h_a).status_code == 403
+
+    # Dual-mode default (sync_require_device_tokens=False): legacy shared token still works for any device.
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-c"}, headers=h_shared).status_code == 200
+    assert "device_status" in client.get("/v1/health", headers=h_shared).json()
+
+    # Strict mode (sync_require_device_tokens=True): legacy shared token rejected, device tokens accepted.
+    monkeypatch.setenv("HIPPO_SYNC_REQUIRE_DEVICE_TOKENS", "1")
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-c"}, headers=h_shared).status_code == 401
+    assert client.post("/v1/push", json={"device": "dev-c", "ops": []}, headers=h_shared).status_code == 401
+    assert "device_status" not in client.get("/v1/health", headers=h_shared).json()
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-b"}, headers=h_b).status_code == 200
+    assert "device_status" in client.get("/v1/health", headers=h_b).json()
+
+    # Revoking device token rejects future requests with 401.
+    assert sync_server.revoke_device_token(sync_db, "dev-a") is True
+    assert sync_server.revoke_device_token(sync_db, "dev-a") is False
+    listed_after = {d["device"]: d for d in sync_server.list_device_tokens(sync_db)}
+    assert listed_after["dev-a"]["active"] is False and listed_after["dev-a"]["revoked_at"] is not None
+    assert listed_after["dev-b"]["active"] is True
+    assert client.post("/v1/push", json={"device": "dev-a", "ops": []}, headers=h_a).status_code == 401
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-a"}, headers=h_a).status_code == 401
+    assert "device_status" not in client.get("/v1/health", headers=h_a).json()
+
+    # Rotating/re-issuing reactivates the device with a new token; old token remains invalid.
+    tok_a2 = sync_server.add_device_token(sync_db, "dev-a")
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-a"}, headers=h_a).status_code == 401
+    assert client.get("/v1/pull", params={"since": 0, "device": "dev-a"}, headers={"Authorization": f"Bearer {tok_a2}"}).status_code == 200

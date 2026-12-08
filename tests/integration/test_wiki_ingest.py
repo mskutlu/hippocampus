@@ -77,3 +77,35 @@ def test_wiki_duplicate_ingest_is_noop(hippo_env):
     assert _json(first.output)["created"] is True
     second = runner.invoke(cli, ["wiki", "ingest", str(src), "--project", "demo"])
     assert _json(second.output)["duplicate"] is True
+
+
+def test_wiki_ingest_preserves_multiple_sources_and_rejects_oversized(hippo_env, tmp_path):
+    import pytest
+    from hippocampus.wiki import ingest as wiki_ingest, naming, storage, workspace
+
+    workspace.init_project(project="demo")
+
+    first = tmp_path / "alpha.md"
+    first.write_text("# Alpha\n\nFirst durable source.\n", encoding="utf-8")
+    second = tmp_path / "beta.md"
+    second.write_text("# Beta\n\nSecond durable source.\n", encoding="utf-8")
+
+    res1 = wiki_ingest.ingest(str(first), project="demo")
+    res2 = wiki_ingest.ingest(str(second), project="demo")
+    assert res1["created"] is True and res2["created"] is True
+
+    project = storage.get_project_by_key("demo")
+    assert project is not None
+    topic = storage.get_page_by_path(project.id, naming.path_for_page("topic", "Ingested Sources"))
+    assert topic is not None
+    assert "[[wiki/sources/Alpha|Alpha]]" in topic.markdown
+    assert "[[wiki/sources/Beta|Beta]]" in topic.markdown
+    assert set(topic.sources) == {res1["source_record"]["id"], res2["source_record"]["id"]}
+
+    big = tmp_path / "huge.md"
+    big.write_bytes(b"x" * (wiki_ingest.MAX_INGEST_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        wiki_ingest.ingest(str(big), project="demo")
+
+    with pytest.raises(ValueError, match="regular file"):
+        wiki_ingest.ingest(str(tmp_path), project="demo")
