@@ -17,9 +17,10 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from hippocampus import config
 from hippocampus.storage.ledger import LedgerEntry
@@ -201,3 +202,34 @@ def write_handoff(
         tmp_path.unlink(missing_ok=True)
         raise
     return path, True
+
+
+def prune_orphans(retention_days: int = 30, *, dry_run: bool = False) -> dict[str, Any]:
+    """Remove handoff files whose session no longer exists and whose mtime exceeds retention_days."""
+    hdir = handoff_dir()
+    if not hdir.exists():
+        return {"dry_run": dry_run, "pruned": 0, "files": []}
+
+    from hippocampus.storage.db import get_ro_conn
+
+    with get_ro_conn() as conn:
+        existing_ids = {r["id"] for r in conn.execute("SELECT id FROM sessions").fetchall()}
+
+    cutoff = time.time() - (max(0, int(retention_days)) * 86400)
+    pruned_files: list[str] = []
+    for path in sorted(hdir.glob("*.md")):
+        if not path.is_file():
+            continue
+        if path.stem in existing_ids:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > cutoff:
+            continue
+        pruned_files.append(str(path))
+        if not dry_run:
+            path.unlink(missing_ok=True)
+
+    return {"dry_run": dry_run, "pruned": len(pruned_files), "files": pruned_files}

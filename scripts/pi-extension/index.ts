@@ -47,7 +47,6 @@ const HIPPOCAMPUS_CLIENT = "__HIPPOCAMPUS_CLIENT__";
 
 // Soft cap on how much markdown we paste into the system prompt per turn.
 const CONTEXT_BUDGET_CHARS = 3500;
-const ASK_TRUNCATE_CHARS = 500;
 const TOOL_CALL_TIMEOUT_MS = 30_000;
 const A2A_CHECK_TIMEOUT_MS = 5_000;
 
@@ -281,15 +280,6 @@ function hippoExec(
 	}
 }
 
-function hippoContext(query: string | undefined, event: string): string {
-	const args = ["context", "--client", HIPPOCAMPUS_CLIENT, "--event", event];
-	if (query && query.trim()) {
-		args.push("--query", query.trim().slice(0, ASK_TRUNCATE_CHARS));
-	}
-	const { ok, stdout } = hippoExec(args);
-	return ok ? stdout.trim() : "";
-}
-
 // ---------------------------------------------------------------------------
 // Tool schemas — loaded from tools.json, which `hippo register` generates
 // from src/hippocampus/mcp/server.py TOOL_SPECS. No hand-mirrored list.
@@ -414,23 +404,12 @@ export default function hippocampus(pi: ExtensionAPI) {
 		if (DISABLED) return undefined;
 		const promptRaw = (event as { prompt?: string }).prompt ?? "";
 		const prompt = promptRaw.trim();
-		if (prompt && !isPeerPrompt(prompt)) { // peer text is untrusted: never log/auto-remember it as a user ask
-			const promptLogged = hippoExec(
-				["transcript", "log", "user", "--client", HIPPOCAMPUS_CLIENT, "--source-event", "BeforeAgentStart", "--stdin"],
-				prompt,
-			).ok;
-			hippoExec(
-				["progress", "log", "ask", prompt.slice(0, ASK_TRUNCATE_CHARS), "--client", HIPPOCAMPUS_CLIENT],
-				undefined,
-				promptLogged ? { HIPPOCAMPUS_TRANSCRIPT_PROMPT_LOGGED: "1" } : {},
-			);
-			hippoExec(
-				["autoremember", "--client", HIPPOCAMPUS_CLIENT, "--stdin", "--quiet"],
-				prompt,
-			);
-		}
-
-		const context = hippoContext(prompt, "BeforeAgentStart").slice(0, CONTEXT_BUDGET_CHARS);
+		// Peer text is untrusted: pass "" so it is never logged/auto-remembered while still fetching context.
+		const res = hippoExec(
+			["hook", "before-agent-start", "--client", HIPPOCAMPUS_CLIENT],
+			isPeerPrompt(prompt) ? "" : prompt,
+		);
+		const context = (res.ok ? res.stdout.trim() : "").slice(0, CONTEXT_BUDGET_CHARS);
 		if (!context) return undefined;
 
 		const current = (event as { systemPrompt?: string }).systemPrompt ?? "";

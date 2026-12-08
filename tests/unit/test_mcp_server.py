@@ -14,13 +14,38 @@ def test_handle_call_tool_unknown_tool_raises(hippo_env):
         asyncio.run(server.handle_call_tool("nope", {}))
 
 
-def test_handle_call_tool_missing_required_arg_raises(hippo_env):
-    import pytest
-
+def test_handle_call_tool_missing_required_arg_returns_error(hippo_env):
     from hippocampus.mcp import server
 
-    with pytest.raises(TypeError):
-        asyncio.run(server.handle_call_tool("recall", {}))
+    result = asyncio.run(server.handle_call_tool("recall", {}))
+    assert "error" in result
+    assert "query" in result["error"]
+
+
+def test_handle_call_tool_unexpected_argument_returns_error(hippo_env):
+    from hippocampus.mcp import server
+
+    result = asyncio.run(server.handle_call_tool("get_stats", {"bogus": 1, "extra": 2}))
+    assert result == {"error": "unexpected argument(s) for get_stats: bogus, extra"}
+
+
+def test_handle_call_tool_value_error_returns_structured_error(hippo_env):
+    from hippocampus.mcp import server
+
+    result = asyncio.run(server.handle_call_tool("remember", {"content": ""}))
+    assert result == {"error": "content is required"}
+
+
+def test_recall_and_get_fragment_are_not_read_only(hippo_env):
+    from hippocampus.mcp import server
+
+    by_name = {t.name: t for t in server.TOOL_SPECS}
+    for name in ("recall", "get_fragment"):
+        ann = by_name[name].annotations
+        assert ann is not None
+        assert ann.readOnlyHint is False
+        assert ann.destructiveHint is False
+        assert ann.idempotentHint is False
 
 
 def test_handle_call_tool_success_returns_plain_dict(hippo_env):

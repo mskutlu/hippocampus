@@ -1,8 +1,9 @@
 """Hippocampus MCP server — stdio transport.
 
-Exposes the 8 tools from `hippocampus.mcp.tools` to any MCP-compatible AI
-client (Devin, Claude Code, Codex, OpenCode, Windsurf, Antigravity, ZCode,
-Zed, ...).
+Exposes the Hippocampus MCP server tools (long-term memory, working ledger,
+LLM wiki, and optional A2A messaging tools from `hippocampus.mcp.tools` and
+`hippocampus.a2a.tools`) to any MCP-compatible AI client (Devin, Claude Code,
+Codex, OpenCode, Windsurf, Antigravity, Pi, ZCode, Zed, Hermes, ...).
 
 Logging goes to stderr + a log file only — never stdout, which is reserved for
 JSON-RPC messages by the stdio transport.
@@ -11,6 +12,7 @@ JSON-RPC messages by the stdio transport.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import sqlite3
 import sys
@@ -81,7 +83,7 @@ TOOL_SPECS: list[Tool] = [
             },
             "required": ["query"],
         },
-        annotations=_READ_ONLY,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False),
     ),
     Tool(
         name="remember",
@@ -186,7 +188,7 @@ TOOL_SPECS: list[Tool] = [
             },
             "required": ["fragment_id"],
         },
-        annotations=_READ_ONLY,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False),
     ),
     Tool(
         name="list_fragments",
@@ -601,12 +603,28 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> dict[str, An
         log.warning("unknown tool requested: %s", name)
         raise ValueError(f"unknown tool: {name}")
     args = arguments or {}
+    sig = inspect.signature(fn)
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if not accepts_kwargs:
+        valid_keys = {
+            param_name
+            for param_name, p in sig.parameters.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        extra = set(args) - valid_keys
+        if extra:
+            return {"error": f"unexpected argument(s) for {name}: {', '.join(sorted(extra))}"}
     gated = A2A.peer_gate(name, args)  # A2A peer turn: quarantine / refuse writes (no-op when a2a is off)
     if gated is not None:
         return gated
     log.info("tool=%s args=%s", name, {k: (v if not isinstance(v, str) else v[:80]) for k, v in args.items()})
     try:
         return fn(**args)
+    except (TypeError, ValueError) as exc:
+        log.warning("tool=%s invalid arguments: %s", name, exc)
+        return {"error": str(exc)}
     except Exception:
         log.exception("tool failed: %s", name)
         raise

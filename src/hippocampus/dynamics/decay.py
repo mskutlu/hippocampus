@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from hippocampus import config
 from hippocampus.storage import feedback, fragments as frag_store, sessions
+from hippocampus.utils import utc_now
 
 
 @dataclass
@@ -43,7 +44,7 @@ class DecayResult:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return utc_now()
 
 
 def run_decay_cycle(*, dry_run: bool = False) -> DecayResult:
@@ -66,9 +67,9 @@ def run_decay_cycle(*, dry_run: bool = False) -> DecayResult:
 
     # Rotate idle sessions BEFORE decay so the shield window reflects them.
     try:
-        from hippocampus.mcp import tools as _tools
+        from hippocampus.services import memory as memory_svc
         if not dry_run:
-            _tools.auto_end_idle_sessions()
+            memory_svc.auto_end_idle_sessions()
     except Exception:
         # Decay must not fail because of idle-ender bookkeeping.
         pass
@@ -84,7 +85,7 @@ def run_decay_cycle(*, dry_run: bool = False) -> DecayResult:
         ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     result = DecayResult()
-    now_iso = _utc_now()
+    now_iso = utc_now()
 
     frags = list(frag_store.iter_all())
     for frag in frags:

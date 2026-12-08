@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from hippocampus import config, embeddings
 from hippocampus.embeddings import search as semantic_search
 from hippocampus.embeddings import store as vstore
-from hippocampus.mcp import tools
+from hippocampus.services import memory as memory_svc
 from hippocampus.storage import fragments as frag_store
 
 
@@ -93,7 +93,7 @@ def merge(keeper_id: str, loser_id: str) -> dict | None:
     if keeper.superseded_by:
         return {"merged": False, "reason": f"{keeper_id} is itself superseded by {keeper.superseded_by}"}
     try:
-        tools._check_supersedable(loser_id, keeper.project)
+        memory_svc.check_supersedable(loser_id, keeper.project)
     except ValueError as e:
         return {"merged": False, "reason": str(e)}
 
@@ -122,7 +122,7 @@ def merge(keeper_id: str, loser_id: str) -> dict | None:
     if delta > 0:
         frag_store.update_fields(keeper_id, accessed_delta=int(delta))
 
-    tools._link_supersede(loser_id, keeper_id)
+    memory_svc.link_supersede(loser_id, keeper_id)
 
     # Best-effort: re-embed the keeper with merged content; remove loser
     try:

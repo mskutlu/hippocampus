@@ -114,8 +114,8 @@ def auto_remember_from_prompt(prompt: str, *, client: str = "unknown") -> dict |
         return None
 
     # Defer imports to keep this module light
+    from hippocampus.services import memory as memory_svc
     from hippocampus.storage.db import get_ro_conn
-    from hippocampus.mcp import tools as T
 
     # Dedup by summary text
     with get_ro_conn() as conn:
@@ -127,7 +127,7 @@ def auto_remember_from_prompt(prompt: str, *, client: str = "unknown") -> dict |
         return None
 
     tags = ["auto-remembered", client]
-    res = T.remember(
+    res = memory_svc.remember(
         content=rule.context,
         summary=rule.summary,
         tags=tags,

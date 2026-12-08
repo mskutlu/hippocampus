@@ -91,19 +91,45 @@ def test_hooks_quote_paths_with_spaces(tmp_path):
     assert guards["PreToolUse"][0]["hooks"][0]["command"] == f'bash "{guard}" pretooluse claude-code'
 
 
-def test_hook_templates_pass_double_dash_and_cli_accepts_dash_prompt(hippo_env):
+def test_hook_templates_pass_double_dash_and_cli_accepts_dash_prompt(hippo_env, monkeypatch):
+    import os
     from hippocampus.cli.main import cli
+    from hippocampus.clients import hook_runner
+    from hippocampus.storage import ledger as ledger_store, sessions
+
+    monkeypatch.setenv("HIPPOCAMPUS_CLIENT", os.environ.get("HIPPOCAMPUS_CLIENT", "pytest"))
 
     repo_root = Path(__file__).resolve().parents[2]
-    for name in ("user-prompt-submit.sh.template", "antigravity-pre-invocation.sh.template"):
+    expected_hooks = {
+        "session-start.sh.template": 'exec "$HIPPO_BIN" hook session-start --client "$CLIENT"',
+        "user-prompt-submit.sh.template": 'exec "$HIPPO_BIN" hook user-prompt-submit --client "$CLIENT"',
+        "post-compaction.sh.template": 'exec "$HIPPO_BIN" hook post-compaction --client "$CLIENT"',
+        "cursor-session-start.sh.template": 'exec "$HIPPO_BIN" hook cursor-session-start --client "$CLIENT"',
+        "cursor-before-submit.sh.template": 'exec "$HIPPO_BIN" hook cursor-before-submit --client "$CLIENT"',
+        "antigravity-session-start.sh.template": 'exec "$HIPPO_BIN" hook session-start --client "$CLIENT"',
+        "antigravity-pre-invocation.sh.template": 'exec "$HIPPO_BIN" hook pre-invocation --client "$CLIENT"',
+    }
+    for name, expected_exec in expected_hooks.items():
         text = (repo_root / "scripts" / "hooks" / name).read_text(encoding="utf-8")
-        assert 'progress log ask --client "$CLIENT" -- "$PROMPT"' in text
+        assert expected_exec in text
+        assert "python3" not in text
 
     res = CliRunner().invoke(cli, ["progress", "log", "ask", "--client", "devin", "--", "-starts-with-dash"])
     assert res.exit_code == 0, res.output
     payload = json.loads(res.output)
     assert payload["logged"] is True
     assert payload["entry"]["content"] == "-starts-with-dash"
+
+    out = hook_runner.run(
+        "user-prompt-submit",
+        client="devin",
+        stdin_text=json.dumps({"prompt": "-starts-with-dash-hook"}),
+    )
+    hook_payload = json.loads(out)
+    assert hook_payload["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert "-starts-with-dash-hook" in hook_payload["additionalContext"]
+    sid = sessions.current_session_id("devin", open_if_missing=False)
+    assert any(e.content == "-starts-with-dash-hook" for e in ledger_store.current_entries(sid))
 
 
 def test_install_sh_syntax_and_safe_sync_instructions(tmp_path):

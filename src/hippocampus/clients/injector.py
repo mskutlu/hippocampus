@@ -17,7 +17,7 @@ import hashlib
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Sequence
 
 from hippocampus import config
 from hippocampus.storage.fragments import Fragment
@@ -298,3 +298,100 @@ def remove_working_block(path: Path) -> bool:
         marker_start=config.WORKING_MARKER_START,
         marker_end=config.WORKING_MARKER_END,
     )
+
+
+def inject_all(
+    *,
+    limit: int | None = None,
+    only: Sequence[str] | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Regenerate the canonical top-N file and upsert blocks into target clients."""
+    from hippocampus.clients.registry import CLIENTS
+    from hippocampus.dynamics import ranking
+    from hippocampus.services.working import session_row
+    from hippocampus.storage import ledger as ledger_store, sessions
+
+    if limit is None:
+        limit = int(config.get_setting("rules_fragment_limit"))
+    frags = ranking.top_n(limit=limit, scope="global")
+    long_block = format_injection_block(frags)
+
+    if commit:
+        config.INJECTION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.INJECTION_FILE.write_text(long_block, encoding="utf-8")
+        config.secure_file(config.INJECTION_FILE)
+
+    targets = [c for c in CLIENTS if not only or c.name in only]
+    clients_out: list[dict[str, Any]] = []
+    for spec in targets:
+        try:
+            sid = sessions.current_session_id(spec.name, open_if_missing=False)
+            entries = ledger_store.current_entries(sid)
+            started_at = (session_row(sid) or {}).get("started_at")
+        except RuntimeError:
+            sid, entries, started_at = None, [], None
+
+        handoff_file = None
+        if sid is not None:
+            from hippocampus import handoff as handoff_mod
+
+            candidate = handoff_mod.handoff_path(sid)
+            if candidate.exists():
+                handoff_file = str(candidate)
+
+        working_block = format_working_block(
+            session_id=sid,
+            client=spec.name,
+            started_at=started_at,
+            entries=entries,
+            handoff_path=handoff_file,
+        )
+
+        if not commit:
+            blocks = 2 if spec.rules_working_block else 1
+            clients_out.append({
+                "client": spec.name,
+                "rules_path": str(spec.rules_path),
+                "message": f"{spec.name}: would upsert {blocks} blocks into {spec.rules_path}",
+            })
+            continue
+
+        try:
+            _, l_reason = upsert_block(
+                spec.rules_path,
+                long_block,
+                create_if_missing=True,
+                header_when_creating=spec.creation_header,
+            )
+            if spec.rules_working_block:
+                _, w_reason = upsert_working_block(
+                    spec.rules_path,
+                    working_block,
+                    create_if_missing=True,
+                    header_when_creating=spec.creation_header,
+                )
+            else:
+                removed = remove_working_block(spec.rules_path)
+                w_reason = "removed" if removed else "disabled"
+            clients_out.append({
+                "client": spec.name,
+                "rules_path": str(spec.rules_path),
+                "long": l_reason,
+                "working": w_reason,
+                "message": f"{spec.name}: long={l_reason} working={w_reason} ({spec.rules_path})",
+            })
+        except Exception as exc:  # noqa: BLE001
+            clients_out.append({
+                "client": spec.name,
+                "rules_path": str(spec.rules_path),
+                "error": str(exc),
+                "message": f"{spec.name}: error {exc}",
+            })
+
+    return {
+        "commit": commit,
+        "canonical": str(config.INJECTION_FILE),
+        "fragments": len(frags),
+        "clients": clients_out,
+    }

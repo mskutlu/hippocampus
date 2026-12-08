@@ -17,10 +17,6 @@ set -uo pipefail
 CLIENT="${1:-antigravity}"
 HIPPO_BIN="__HIPPO_BIN__"
 
-hippo_available() {
-    [[ -x "$HIPPO_BIN" ]] || command -v "$HIPPO_BIN" >/dev/null 2>&1
-}
-
 detect_hippo_context() {
     if [[ -z "${HIPPOCAMPUS_TTY:-}" ]]; then
         local tty_name
@@ -39,100 +35,10 @@ detect_hippo_context() {
     export HIPPOCAMPUS_CWD="${HIPPOCAMPUS_CWD:-${PWD:-}}"
 }
 
-# Antigravity executes hooks with working directory set to the directory
-# containing hooks.json (~/.gemini/config/), not the user's workspace.
-# Pull the real workspace directory from the stdin payload so project
-# scoping and session keys match the user's workspace.
-export_antigravity_cwd() {
-    local json="${1:-}"
-    [[ -z "$json" ]] && return 0
-    local ag_cwd
-    ag_cwd="$(printf '%s' "$json" | python3 -c '
-import json, sys
-try:
-    data = json.loads(sys.stdin.read() or "{}")
-except Exception:
-    data = {}
-cwd = (data.get("cwd") or "").strip()
-if not cwd:
-    roots = data.get("workspacePaths")
-    if isinstance(roots, list) and roots:
-        cwd = str(roots[0] or "").strip()
-print(cwd)
-' 2>/dev/null || true)"
-    if [[ -n "$ag_cwd" ]]; then
-        export HIPPOCAMPUS_CWD="$ag_cwd"
-    fi
-}
-
-INPUT_JSON="$(cat 2>/dev/null || true)"
-export_antigravity_cwd "$INPUT_JSON"
 detect_hippo_context
 
-# Best-effort: open/rotate a session for this client so `hippo progress show`
-# reflects reality from turn 0.
-if hippo_available; then
-    HIPPOCAMPUS_CLIENT="$CLIENT" "$HIPPO_BIN" session start --client "$CLIENT" >/dev/null 2>&1 || true
+if [[ -x "$HIPPO_BIN" ]] || command -v "$HIPPO_BIN" >/dev/null 2>&1; then
+    exec "$HIPPO_BIN" hook session-start --client "$CLIENT"
 fi
 
-# Static protocol text — must stay short; this is what the AI sees on
-# turn 0 if every other call below fails.
-PROTOCOL=$(cat <<'EOF'
-## Hippocampus memory is ACTIVE for this session.
-
-You have access to MCP tools for both long-term and working memory. Follow
-this protocol reflexively — the user should never have to ask you to use it:
-
-Working memory (short-term, per session):
-- After **every** user message, call log_progress(kind="ask", content="<one-line paraphrase>") if it has not been auto-logged.
-- After **every** completed action, call log_progress(kind="done", content="<what you did>").
-- On decisions: log_progress(kind="decision", content="<decision>").
-- On blockers: log_progress(kind="blocker", content="<blocker>").
-- On planned next steps: log_progress(kind="next", content="<next>").
-- Call get_progress() if you need more detail than the WORKING block shows.
-
-Long-term memory (cross-session, cross-client):
-- Before answering anything domain-specific, call recall(query="...") to pull relevant fragments. Each recall boosts confidence on the hits.
-- When you learn something durable, call remember(content=..., summary=..., tags=[...], pinned=<bool>).
-- When a recalled fragment is wrong, call forget(fragment_id=..., reason=...).
-- If you know the correct fact, call remember(..., supersedes="<old id>") instead of only forget.
-- What to remember: durable facts (decisions + rationale, owners, constraints, gotchas); dates as YYYY-MM-DD.
-- Never remember live state a tool owns (MR/PR/ticket status, pod/deploy state, counts); fetch it live.
-- If remember returns similar fragments, prefer supersedes="<id>" over a parallel fragment.
-- At task completion, call end_progress(distill_to_fragment=true, summary="...") to rotate the session and condense the ledger into a long-term fragment.
-
-The live working ledger and top long-term fragments are injected via
-SessionStart and PreInvocation hooks; that payload is the source of truth.
-Your always-on global rule (~/.gemini/config/rules/hippocampus.md) also
-carries the HIPPOCAMPUS marker blocks.
-EOF
-)
-
-# Live snapshot: working ledger + top-N fragments. May be empty for a brand-new install.
-LIVE=""
-if hippo_available; then
-    LIVE=$(HIPPOCAMPUS_CLIENT="$CLIENT" "$HIPPO_BIN" context --client "$CLIENT" --event SessionStart 2>/dev/null || true)
-fi
-
-CONTEXT="${PROTOCOL}"
-if [[ -n "$LIVE" ]]; then
-    CONTEXT="${PROTOCOL}
-
----
-
-${LIVE}"
-fi
-
-python3 -c '
-import json, sys
-ctx = sys.stdin.read()
-print(json.dumps({
-    "injectSteps": [
-        {
-            "systemMessage": {
-                "systemMessage": ctx,
-            }
-        }
-    ]
-}))
-' <<< "$CONTEXT"
+echo "{}"

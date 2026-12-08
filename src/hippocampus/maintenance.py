@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from hippocampus import config
 from hippocampus.storage.db import get_conn, get_ro_conn
 from hippocampus.storage import fragments as frag_store
 from hippocampus.sync import obsidian_mirror
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+from hippocampus.utils import utc_now
 
 
 def _fragment_file_ids() -> set[str]:
@@ -135,7 +130,7 @@ def cleanup_sessions(*, dry_run: bool = True, max_age_hours: int | None = None) 
     V11: ended sessions whose only trace is `session_accesses` (hook injection
     noise) are also deleted once older than `max_age_hours`.
     """
-    now = _now()
+    now = utc_now()
     age_hours = (
         int(config.get_setting("session_cleanup_age_hours") or 0)
         if max_age_hours is None
@@ -388,7 +383,7 @@ def purge_noise(*, dry_run: bool = True) -> dict[str, Any]:
     for fid in noise_ids:
         frag_store.delete(fid)
 
-    from hippocampus.mcp import tools as T
+    from hippocampus.services import memory as memory_svc
 
     for row in oversized:
         if row["id"] in noise_ids:
@@ -400,7 +395,7 @@ def purge_noise(*, dry_run: bool = True) -> dict[str, Any]:
             except Exception:
                 entries = []
             if entries:
-                new_content = T._render_ledger_as_fragment(entries, explicit_summary=row["summary"])
+                new_content = memory_svc.render_ledger_as_fragment(entries, explicit_summary=row["summary"])
                 result["rerendered"] += 1
         if new_content is None:
             new_content = row["content"][: max_chars - 1].rstrip() + "…"
@@ -464,15 +459,23 @@ def prune_accreted_tags(*, dry_run: bool = True) -> dict[str, Any]:
 
 
 def run_daily_maintenance(*, dry_run: bool = False) -> dict[str, Any]:
-    """Archive + session cleanup + feedback prune + reindex, in that order."""
+    """Backup, archive, clean sessions/transcripts/handoffs, reconcile mirror, vacuum, and reindex."""
+    from hippocampus import handoff
     from hippocampus.dynamics import archive as archive_dyn
-    from hippocampus.storage import feedback
+    from hippocampus.storage import backup, feedback, transcript as transcript_store
 
     out: dict[str, Any] = {"dry_run": dry_run}
+    out["backup"] = {"skipped": True} if dry_run else backup.create(prefix="hippocampus")
     out["archive"] = archive_dyn.run_archive_cycle(dry_run=dry_run).as_dict()
     out["sessions"] = cleanup_sessions(dry_run=dry_run)
     days = int(config.get_setting("feedback_retention_days") or 0)
     out["feedback_pruned"] = 0 if dry_run else feedback.prune(days)
+    t_days = int(config.get_setting("transcript_retention_days") or 0)
+    out["transcripts_pruned"] = (
+        0 if (dry_run or t_days <= 0) else transcript_store.purge(older_than_days=t_days)
+    )
+    out["handoffs"] = handoff.prune_orphans(dry_run=dry_run)
+    out["mirror"] = reconcile_mirror(dry_run=dry_run)
     if not dry_run:
         from hippocampus.storage import db as _db
 
@@ -484,3 +487,26 @@ def run_daily_maintenance(*, dry_run: bool = False) -> dict[str, Any]:
     except Exception as exc:  # embeddings optional
         out["reindex"] = {"error": str(exc)}
     return out
+
+
+def doctor_fix() -> dict[str, Any]:
+    """Perform safe one-command remediation across DB, mirror, embeddings, and client rules."""
+    from hippocampus.clients import injector
+    from hippocampus.storage import db
+
+    config.ensure_dirs()
+    db.init_db()
+    mirror_res = reconcile_mirror(dry_run=False)
+    try:
+        from hippocampus.embeddings import search as semantic_search
+
+        reindex_res = semantic_search.reindex(force=False)
+    except Exception as exc:  # embeddings optional / unavailable
+        reindex_res = {"error": str(exc)}
+    inject_res = injector.inject_all(commit=True)
+    return {
+        "ok": True,
+        "mirror": mirror_res,
+        "reindex": reindex_res,
+        "inject": inject_res,
+    }

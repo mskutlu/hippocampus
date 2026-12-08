@@ -19,6 +19,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "httpx>=0.27",
+    "ruff>=0.8",
 ]
 semantic = [
     "fastembed>=0.3.0",
@@ -57,11 +58,15 @@ path = "src/hippocampus/__init__.py"
 testpaths = ["tests"]
 addopts = "-v --tb=short"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "model_smoke: opt-in test using a real embedding model",
 ]
 
 [dependency-groups]
 dev = [
-    "pytest>=9.0.3",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "httpx>=0.27",
+    "ruff>=0.8",
 ]
