@@ -50,7 +50,7 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _CSP_HEADER = (
     "default-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "img-src 'self' data:; "
     "connect-src 'self'"
 )
@@ -104,6 +104,20 @@ if FASTAPI_AVAILABLE:
     class ConfigBody(BaseModel):
         key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
         value: Any
+
+    class FragmentUpdateBody(BaseModel):
+        content: str | None = Field(default=None, max_length=100_000)
+        summary: str | None = Field(default=None, max_length=500)
+        tags: list[str] | None = Field(default=None, max_length=50)
+        project: str | None = Field(default=None, max_length=64)
+
+    class SupersedeBody(BaseModel):
+        replacement_id: str = Field(min_length=1, max_length=100)
+
+    class WikiQueryBody(BaseModel):
+        question: str = Field(min_length=1, max_length=10_000)
+        project: str | None = Field(default=None, max_length=200)
+        limit: int = Field(default=8, ge=1, le=50)
 
 
 def _require_token(request: "Request", x_hippo_token: str | None) -> None:
@@ -165,6 +179,34 @@ def _is_loopback_host(host: str) -> bool:
         return ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _resolve_wiki_project(project: str | None):
+    """Resolve a wiki project by id, exact project_key, or derived slug."""
+    from hippocampus.wiki import projects as wiki_projects, storage as wiki_storage
+
+    if project:
+        for candidate in wiki_storage.list_projects(limit=1000):
+            if candidate.id == project or candidate.project_key == project:
+                return candidate
+        return wiki_projects.get_project(project)
+    return wiki_projects.get_project(None)
+
+
+def _a2a_set_paused(paused: bool) -> dict[str, Any]:
+    """Toggle A2A pause state locally and forward to a configured sync hub."""
+    from hippocampus.a2a import client as a2a_client, store as a2a_store
+
+    db = a2a_store.db_path()
+    a2a_store.set_paused(db, paused)
+    route = "/v1/a2a/pause" if paused else "/v1/a2a/resume"
+    if (config.get_setting("sync_url") or "").strip() and (config.get_setting("sync_token") or "").strip():
+        try:
+            hub_res = a2a_client.Mailbox()._call("POST", route)
+            return {"paused": paused, **hub_res}
+        except a2a_store.A2AError as exc:
+            return {"paused": paused, "hub_error": f"{exc.status} {exc.reason}"}
+    return {"paused": paused}
 
 
 def create_app(allowed_hosts: Iterable[str] | None = None) -> "FastAPI":
@@ -270,6 +312,7 @@ def create_app(allowed_hosts: Iterable[str] | None = None) -> "FastAPI":
         tag: str | None = Query(default=None, max_length=100),
         min_confidence: float = Query(default=0.0, ge=0.0, le=1.0),
         limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
         project: str | None = Query(default=None, max_length=64),
     ) -> dict:
         scope = "all"
@@ -277,7 +320,25 @@ def create_app(allowed_hosts: Iterable[str] | None = None) -> "FastAPI":
             scope, project = "global", None
         elif project:
             scope = "project"
-        return tools.list_fragments(tag=tag, min_confidence=min_confidence, limit=limit, project=project, scope=scope)
+        res = tools.list_fragments(
+            tag=tag,
+            min_confidence=min_confidence,
+            limit=max(10_000, offset + limit),
+            project=project,
+            scope=scope,
+        )
+        all_fragments = res["fragments"]
+        if tag and min_confidence > 0.0:
+            all_fragments = [f for f in all_fragments if f.get("confidence", 0.0) >= min_confidence]
+        total = len(all_fragments)
+        sliced = all_fragments[offset : offset + limit]
+        return {
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "count": len(sliced),
+            "fragments": sliced,
+        }
 
     @app.get("/api/projects")
     def api_projects() -> dict:
@@ -304,6 +365,74 @@ def create_app(allowed_hosts: Iterable[str] | None = None) -> "FastAPI":
             pinned=body.pinned,
         )
 
+    @app.patch("/api/fragments/{fragment_id}")
+    def api_fragment_update(fragment_id: str, body: FragmentUpdateBody = Body(...)) -> dict:
+        from hippocampus.storage import fragments as frag_store
+
+        tools._ensure_bootstrapped()
+        existing = frag_store.get(fragment_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="fragment not found")
+
+        update_kwargs: dict[str, Any] = {}
+        if body.content is not None:
+            stripped_content = body.content.strip()
+            if not stripped_content:
+                raise HTTPException(status_code=422, detail="content cannot be empty")
+            update_kwargs["content"] = stripped_content
+
+        if body.summary is not None:
+            update_kwargs["summary"] = body.summary.strip()
+
+        if "project" in body.model_fields_set:
+            if body.project is None or not body.project.strip():
+                update_kwargs["project"] = None
+            else:
+                update_kwargs["project"] = body.project.strip()
+
+        if body.tags is not None:
+            cleaned = frag_store.clean_tags(body.tags)
+            target_tags = cleaned
+            if cleaned:
+                try:
+                    from hippocampus.storage import tag_canonical
+
+                    target_tags = tag_canonical.canonicalize(cleaned)
+                except Exception:
+                    target_tags = list(cleaned)
+            target_set = set(target_tags)
+            existing_set = set(existing.tags or [])
+            update_kwargs["remove_tags"] = [t for t in existing_set if t not in target_set]
+            update_kwargs["add_tags"] = [t for t in target_tags if t not in existing_set]
+
+        if update_kwargs:
+            updated = frag_store.update_fields(fragment_id, **update_kwargs)
+            if updated is None:
+                raise HTTPException(status_code=404, detail="fragment not found")
+            if "content" in update_kwargs or "summary" in update_kwargs or "add_tags" in update_kwargs:
+                try:
+                    from hippocampus.embeddings import search as semantic_search
+
+                    semantic_search.upsert_for_fragment(fragment_id)
+                except Exception:
+                    pass
+        else:
+            updated = existing
+
+        return {"found": True, "fragment": updated.to_dict()}
+
+    @app.post("/api/fragments/{fragment_id}/supersede")
+    def api_fragment_supersede(fragment_id: str, body: SupersedeBody = Body(...)) -> dict:
+        replacement_id = body.replacement_id.strip()
+        if not replacement_id:
+            raise HTTPException(status_code=422, detail="replacement_id is required")
+        try:
+            return tools.supersede(fragment_id, replacement_id)
+        except ValueError as exc:
+            msg = str(exc)
+            status = 404 if "not found" in msg else 400
+            raise HTTPException(status_code=status, detail=msg)
+
     @app.post("/api/fragments/{fragment_id}/pin")
     def api_pin(fragment_id: str) -> dict:
         return tools.pin(fragment_id)
@@ -315,6 +444,80 @@ def create_app(allowed_hosts: Iterable[str] | None = None) -> "FastAPI":
     @app.post("/api/fragments/{fragment_id}/mark")
     def api_mark(fragment_id: str, body: MarkBody = Body(...)) -> dict:
         return tools.mark(fragment_id, useful=body.useful, reason=body.reason)
+
+    # ------------------------------------------------------------------
+    # Review queue & radar
+    # ------------------------------------------------------------------
+
+    @app.get("/api/review")
+    def api_review(
+        limit: int = Query(default=50, ge=1, le=500),
+        source_type: str | None = Query(default=None, max_length=100),
+        neighbors: int = Query(default=5, ge=0, le=20),
+        threshold: float = Query(default=0.7, ge=0.0, le=1.0),
+    ) -> dict:
+        from hippocampus.services import memory as memory_svc
+        from hippocampus.storage import fragments as frag_store
+
+        tools._ensure_bootstrapped()
+        candidates = frag_store.list_candidates(limit=limit, source_type=source_type or None)
+        pools: dict[str | None, set[str]] = {}
+        items: list[dict[str, Any]] = []
+        for f in candidates:
+            entry = f.to_dict()
+            if neighbors > 0:
+                if f.project not in pools:
+                    pools[f.project] = frag_store.curated_ids(f.project)
+                found_neighbors = memory_svc.similar_fragments(
+                    f,
+                    limit=neighbors,
+                    threshold=threshold,
+                    allowed_ids=pools[f.project],
+                    detail=True,
+                )
+                entry["review_neighbors"] = found_neighbors or []
+            else:
+                entry["review_neighbors"] = []
+            items.append(entry)
+        return {"count": len(items), "candidates": items}
+
+    @app.post("/api/review/{fragment_id}/approve")
+    def api_review_approve(fragment_id: str) -> dict:
+        from hippocampus.storage import fragments as frag_store
+
+        tools._ensure_bootstrapped()
+        updated = frag_store.update_fields(fragment_id, review_state="approved")
+        if updated is None:
+            raise HTTPException(status_code=404, detail="fragment not found")
+        feedback_store.log(fragment_id, "approve")
+        return {"approved": True, "fragment": updated.to_dict()}
+
+    @app.post("/api/review/{fragment_id}/reject")
+    def api_review_reject(fragment_id: str) -> dict:
+        from hippocampus.storage import fragments as frag_store
+
+        tools._ensure_bootstrapped()
+        frag = frag_store.get(fragment_id)
+        if frag is None:
+            raise HTTPException(status_code=404, detail="fragment not found")
+        feedback_store.log(fragment_id, "archive", reason="review-reject")
+        if frag.source_type in frag_store.REJECTABLE_SOURCE_TYPES:
+            frag_store.record_rejection(frag)
+        removed = frag_store.delete(fragment_id)
+        return {"rejected": True, "deleted": removed, "fragment_id": fragment_id}
+
+    @app.get("/api/radar")
+    def api_radar(
+        low: float = Query(default=0.80, ge=0.0, le=1.0),
+        high: float = Query(default=0.95, ge=0.0, le=1.0),
+        limit: int = Query(default=25, ge=1, le=200),
+    ) -> dict:
+        if low > high:
+            raise HTTPException(status_code=422, detail="low must be <= high")
+        from hippocampus import maintenance
+
+        tools._ensure_bootstrapped()
+        return maintenance.radar(low=low, high=high, limit=limit)
 
     @app.get("/api/triage")
     def api_triage(limit: int = Query(default=100, ge=1, le=500)) -> dict:
@@ -387,6 +590,146 @@ def create_app(allowed_hosts: Iterable[str] | None = None) -> "FastAPI":
     @app.post("/api/progress/undo")
     def api_progress_undo(body: ProgressUndoBody = Body(default_factory=ProgressUndoBody)) -> dict:
         return tools.undo_last_entry(client=body.client)
+
+    @app.get("/api/clients")
+    def api_clients() -> dict:
+        from hippocampus.clients import registry
+
+        return {
+            "clients": [c.name for c in registry.CLIENTS],
+            "labels": {c.name: c.label for c in registry.CLIENTS},
+        }
+
+    @app.get("/api/handoff")
+    def api_handoff(client: str | None = Query(default=None, max_length=100)) -> dict:
+        return tools.get_handoff(client=client)
+
+    @app.get("/api/transcript")
+    def api_transcript(
+        client: str | None = Query(default=None, max_length=100),
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> dict:
+        return tools.get_transcript(client=client, limit=limit)
+
+    # ------------------------------------------------------------------
+    # Wiki browser
+    # ------------------------------------------------------------------
+
+    @app.get("/api/wiki/projects")
+    def api_wiki_projects() -> dict:
+        from hippocampus.wiki import storage as wiki_storage
+
+        tools._ensure_bootstrapped()
+        projs = wiki_storage.list_projects(limit=500)
+        return {"count": len(projs), "projects": [p.to_dict() for p in projs]}
+
+    @app.get("/api/wiki/pages")
+    def api_wiki_pages(
+        project: str | None = Query(default=None, max_length=200),
+        page_type: str | None = Query(default=None, max_length=64),
+        limit: int = Query(default=1000, ge=1, le=5000),
+    ) -> dict:
+        from hippocampus.wiki import storage as wiki_storage
+
+        tools._ensure_bootstrapped()
+        p = _resolve_wiki_project(project)
+        if p is None:
+            raise HTTPException(status_code=404, detail="wiki project not found")
+        pages = wiki_storage.list_pages(p.id, page_type=page_type, limit=limit)
+        return {"project": p.to_dict(), "count": len(pages), "pages": [pg.to_dict() for pg in pages]}
+
+    @app.get("/api/wiki/page")
+    def api_wiki_page(
+        page: str = Query(..., min_length=1, max_length=500),
+        project: str | None = Query(default=None, max_length=200),
+    ) -> dict:
+        from hippocampus.wiki import storage as wiki_storage
+
+        tools._ensure_bootstrapped()
+        p = _resolve_wiki_project(project)
+        if p is None:
+            raise HTTPException(status_code=404, detail="wiki project not found")
+        pg = wiki_storage.resolve_page(p.id, page)
+        if pg is None:
+            raise HTTPException(status_code=404, detail="wiki page not found")
+        source_records = [s.to_dict() for s in wiki_storage.sources_by_ids(p.id, pg.sources)]
+        return {"project": p.to_dict(), "page": pg.to_dict(), "source_records": source_records}
+
+    @app.post("/api/wiki/query")
+    def api_wiki_query(body: WikiQueryBody = Body(...)) -> dict:
+        tools._ensure_bootstrapped()
+        p = _resolve_wiki_project(body.project) if body.project else None
+        proj_key = p.project_key if p is not None else body.project
+        return tools.wiki_query(body.question, project=proj_key, limit=body.limit)
+
+    @app.get("/api/wiki/lint")
+    def api_wiki_lint(project: str | None = Query(default=None, max_length=200)) -> dict:
+        tools._ensure_bootstrapped()
+        p = _resolve_wiki_project(project) if project else None
+        proj_key = p.project_key if p is not None else project
+        return tools.wiki_lint(project=proj_key)
+
+    # ------------------------------------------------------------------
+    # A2A console
+    # ------------------------------------------------------------------
+
+    @app.get("/api/a2a/status")
+    def api_a2a_status() -> dict:
+        from hippocampus import a2a
+        from hippocampus.a2a import client as a2a_client, policy as a2a_policy, store as a2a_store
+
+        db = a2a_store.db_path()
+        with a2a_store.connect_ro(db) as conn:
+            paused = a2a_store._is_paused(conn)
+        agents: list[dict[str, Any]] = []
+        try:
+            res = a2a_client.Mailbox().agents()
+            if isinstance(res, dict) and isinstance(res.get("agents"), list):
+                agents = res["agents"]
+        except Exception:
+            agents = []
+        return {
+            "enabled": a2a.enabled(),
+            "paused": paused,
+            "quarantine": a2a_store.quarantine_list(db),
+            "policy": a2a_policy.table(),
+            "audit": a2a_store.audit(db, limit=30),
+            "agents": agents,
+        }
+
+    @app.post("/api/a2a/quarantine/{qid}/approve")
+    def api_a2a_quarantine_approve(qid: str) -> dict:
+        from hippocampus.a2a import store as a2a_store
+
+        db = a2a_store.db_path()
+        row = a2a_store.quarantine_get(db, qid)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"no quarantined item {qid}")
+        try:
+            out = tools.remember(**row["args"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not out.get("stored"):
+            raise HTTPException(status_code=400, detail=f"not stored ({out.get('reason')})")
+        a2a_store.quarantine_resolve(db, qid, "quarantine_approve", out["fragment"]["id"])
+        return {"approved": True, "qid": qid, **out}
+
+    @app.post("/api/a2a/quarantine/{qid}/reject")
+    def api_a2a_quarantine_reject(qid: str) -> dict:
+        from hippocampus.a2a import store as a2a_store
+
+        db = a2a_store.db_path()
+        if not a2a_store.quarantine_resolve(db, qid, "quarantine_reject"):
+            raise HTTPException(status_code=404, detail=f"no quarantined item {qid}")
+        return {"rejected": True, "qid": qid}
+
+    @app.post("/api/a2a/pause")
+    def api_a2a_pause() -> dict:
+        return _a2a_set_paused(True)
+
+    @app.post("/api/a2a/resume")
+    def api_a2a_resume() -> dict:
+        return _a2a_set_paused(False)
 
     # ------------------------------------------------------------------
     # Embeddings

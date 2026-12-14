@@ -74,8 +74,19 @@ def test_list_tools_hides_unused_feature_tools(hippo_env, monkeypatch):
     from hippocampus.wiki import storage
 
     sdb.init_db()
-    wiki = {"wiki_status", "wiki_lint", "wiki_export", "wiki_ingest", "wiki_query",
-            "wiki_file_answer", "wiki_index", "wiki_log"}
+    wiki = {
+        "wiki_status",
+        "wiki_lint",
+        "wiki_export",
+        "wiki_ingest",
+        "wiki_query",
+        "wiki_file_answer",
+        "wiki_index",
+        "wiki_log",
+        "wiki_get_page",
+        "wiki_update_page",
+        "wiki_delete_page",
+    }
     a2a = {"send_message", "inbox", "reply", "list_agents"}
 
     def check(wiki_listed, a2a_on):

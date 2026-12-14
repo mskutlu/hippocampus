@@ -215,6 +215,107 @@ def get_page_by_path(project_id: str, path: str) -> WikiPage | None:
         return _row_page(row, conn) if row else None
 
 
+def resolve_page(project_id: str, path_or_id: str) -> WikiPage | None:
+    """Resolve a page by exact ID, exact path, or case-insensitive title/normalized_title."""
+    key = (path_or_id or "").strip()
+    if not key:
+        return None
+    with get_ro_conn() as conn:
+        for sql, params in (
+            ("SELECT * FROM wiki_pages WHERE project_id = ? AND id = ?", (project_id, key)),
+            ("SELECT * FROM wiki_pages WHERE project_id = ? AND path = ?", (project_id, key)),
+            (
+                "SELECT * FROM wiki_pages WHERE project_id = ? AND LOWER(title) = LOWER(?) ORDER BY path LIMIT 1",
+                (project_id, key),
+            ),
+            (
+                "SELECT * FROM wiki_pages WHERE project_id = ? AND LOWER(normalized_title) = LOWER(?) ORDER BY path LIMIT 1",
+                (project_id, key),
+            ),
+        ):
+            row = conn.execute(sql, params).fetchone()
+            if row:
+                return _row_page(row, conn)
+        if ":" not in key and "/" not in key and re.search(r"[a-z0-9]", key, re.I):
+            norm_bare = normalize_title(key)
+            row = conn.execute(
+                "SELECT * FROM wiki_pages WHERE project_id = ? AND normalized_title LIKE ? ORDER BY path LIMIT 1",
+                (project_id, f"%:{norm_bare}"),
+            ).fetchone()
+            if row:
+                return _row_page(row, conn)
+    return None
+
+
+def update_page(
+    project_id: str,
+    page_id: str,
+    *,
+    markdown: str,
+    title: str | None = None,
+    status: str | None = None,
+    frontmatter: dict[str, Any] | None = None,
+) -> WikiPage | None:
+    """Update an existing wiki page's markdown, title, status, and links in place."""
+    now = _now()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM wiki_pages WHERE project_id = ? AND id = ?",
+            (project_id, page_id),
+        ).fetchone()
+        if not row:
+            return None
+        existing = _row_page(row, conn)
+        new_title = title.strip() if title and title.strip() else existing.title
+        new_status = status.strip() if status and status.strip() else existing.status
+        new_norm = normalize_title(new_title, existing.page_type)
+        if new_norm != existing.normalized_title:
+            conflict = conn.execute(
+                "SELECT id FROM wiki_pages WHERE project_id = ? AND normalized_title = ? AND id != ?",
+                (project_id, new_norm, page_id),
+            ).fetchone()
+            if conflict:
+                raise ValueError(f"another wiki page already uses normalized title {new_norm!r}")
+        merged_fm = dict(frontmatter if frontmatter is not None else existing.frontmatter)
+        merged_fm["title"] = new_title
+        merged_fm["type"] = existing.page_type
+        merged_fm["status"] = new_status
+        merged_fm.setdefault("sources", existing.sources)
+        merged_fm.setdefault("tags", [existing.page_type])
+        conn.execute(
+            """
+            UPDATE wiki_pages
+            SET title = ?, normalized_title = ?, markdown = ?, frontmatter_json = ?,
+                status = ?, updated_at = ?
+            WHERE project_id = ? AND id = ?
+            """,
+            (new_title, new_norm, markdown, _json(merged_fm), new_status, now, project_id, page_id),
+        )
+        replace_links(conn, page_id, extract_wikilinks(markdown))
+        conn.execute("UPDATE wiki_projects SET updated_at = ? WHERE id = ?", (now, project_id))
+        updated_row = conn.execute("SELECT * FROM wiki_pages WHERE id = ?", (page_id,)).fetchone()
+        return _row_page(updated_row, conn)
+
+
+def delete_page(project_id: str, path_or_id: str) -> WikiPage | None:
+    """Resolve and delete a wiki page along with its source links and wikilinks."""
+    page = resolve_page(project_id, path_or_id)
+    if page is None:
+        return None
+    now = _now()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM wiki_page_sources WHERE page_id = ?", (page.id,))
+        conn.execute("DELETE FROM wiki_links WHERE page_id = ?", (page.id,))
+        cur = conn.execute(
+            "DELETE FROM wiki_pages WHERE project_id = ? AND id = ?",
+            (project_id, page.id),
+        )
+        if cur.rowcount <= 0:
+            return None
+        conn.execute("UPDATE wiki_projects SET updated_at = ? WHERE id = ?", (now, project_id))
+    return page
+
+
 def list_pages(project_id: str, page_type: str | None = None, limit: int = 1000) -> list[WikiPage]:
     with get_ro_conn() as conn:
         if page_type:

@@ -14,7 +14,7 @@ from hippocampus.mcp._common import (
     _ensure_bootstrapped,
 )
 from hippocampus.services import memory as memory_svc
-from hippocampus.storage import feedback, fragments as frag_store, sessions
+from hippocampus.storage import associations, feedback, fragments as frag_store, sessions
 
 _RRF_K = 60  # standard RRF constant
 NEIGHBOR_CONTENT_CHARS = memory_svc.NEIGHBOR_CONTENT_CHARS
@@ -96,11 +96,15 @@ def recall(
     semantic_ranks: dict[str, int] = {}
     semantic_scores: dict[str, float] = {}  # raw cosine, for diagnostics only
     semantic_available = False
+    allowed_scope: set[str] | None = None
+    allowed_scope_loaded = False
     try:
         from hippocampus.embeddings import search as semantic_search  # lazy
 
+        allowed_scope = frag_store.ids_in_scope(project, scope)
+        allowed_scope_loaded = True
         sem_hits = semantic_search.semantic_topk(
-            query, k=pool_size, allowed_ids=frag_store.ids_in_scope(project, scope)
+            query, k=pool_size, allowed_ids=allowed_scope
         )
         for rank_idx, (fid, score) in enumerate(sem_hits):
             semantic_ranks[fid] = rank_idx + 1
@@ -134,17 +138,69 @@ def recall(
         ranked.append((fid, combined))
     ranked.sort(key=lambda t: -t[1])
 
-    # Hydrate fragments — prefer those already in the FTS pool
-    hit_frags = []
-    for fid, _ in ranked:
-        if len(hit_frags) >= limit:
-            break
+    # Hydrate the full ranked pool before slicing so candidate down-weighting
+    # and 1-hop associative expansion can re-order or surface neighbors cleanly.
+    penalty_raw = config.get_setting("recall_candidate_penalty")
+    cand_penalty = 0.5 if penalty_raw is None else float(penalty_raw)
+    graph_boost_raw = config.get_setting("recall_graph_boost")
+    graph_boost = 0.15 if graph_boost_raw is None else float(graph_boost_raw)
+    graph_hops_raw = config.get_setting("recall_graph_hops")
+    graph_hops = 1 if graph_hops_raw is None else int(graph_hops_raw)
+
+    hydrated: dict[str, frag_store.Fragment] = {}
+    scores_map: dict[str, float] = {}
+    for fid, combined in ranked:
         f = fts_frags.get(fid) or frag_store.get(fid)
         if f is None or f.confidence < min_confidence or f.superseded_by:
             continue
         if not include_candidates and f.review_state != "approved":
             continue
-        hit_frags.append(f)
+        score = combined * cand_penalty if f.review_state == "candidate" else combined
+        hydrated[fid] = f
+        scores_map[fid] = score
+
+    if not hydrated:
+        return {
+            "query": query,
+            "count": 0,
+            "fragments": [],
+            "semantic_available": semantic_available,
+            "semantic_weight": round(w_sem, 2),
+        }
+
+    initial_sorted = sorted(hydrated.keys(), key=lambda fid: -scores_map[fid])
+    approved_seeds = [fid for fid in initial_sorted if hydrated[fid].review_state == "approved"]
+    if len(approved_seeds) >= 3:
+        seed_ids = approved_seeds[:3]
+    else:
+        seed_ids = sorted(
+            initial_sorted,
+            key=lambda fid: (0 if hydrated[fid].review_state == "approved" else 1, -scores_map[fid]),
+        )[:3]
+
+    graph_boosts: dict[str, float] = {}
+    if graph_hops >= 1 and graph_boost > 0.0 and seed_ids:
+        if not allowed_scope_loaded:
+            allowed_scope = frag_store.ids_in_scope(project, scope)
+            allowed_scope_loaded = True
+        for seed_rank, seed_id in enumerate(seed_ids, start=1):
+            for nb_id, weight, _count in associations.get_associated(seed_id, limit=5):
+                if weight < 2.0:
+                    continue
+                if allowed_scope is not None and nb_id not in allowed_scope:
+                    continue
+                nb = hydrated.get(nb_id) or frag_store.get(nb_id)
+                if nb is None or nb.confidence < min_confidence or nb.superseded_by:
+                    continue
+                if not include_candidates and nb.review_state != "approved":
+                    continue
+                delta = graph_boost * _rrf(seed_rank) * min(1.0, float(weight) / 5.0)
+                hydrated[nb_id] = nb
+                scores_map[nb_id] = scores_map.get(nb_id, 0.0) + delta
+                graph_boosts[nb_id] = graph_boosts.get(nb_id, 0.0) + delta
+
+    final_ids = sorted(hydrated.keys(), key=lambda fid: -scores_map[fid])
+    hit_frags = [hydrated[fid] for fid in final_ids[:limit]]
     if not hit_frags:
         return {
             "query": query,
@@ -184,6 +240,7 @@ def recall(
                     "fts_rank": fts_ranks.get(f.id),
                     "semantic_rank": semantic_ranks.get(f.id),
                     "semantic": round(semantic_scores.get(f.id, 0.0), 4),
+                    "graph_boost": round(graph_boosts.get(f.id, 0.0), 4),
                 },
             }
         )

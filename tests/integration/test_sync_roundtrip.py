@@ -344,3 +344,84 @@ def test_per_device_tokens_dual_mode_and_revocation(hippo_env, tmp_path, monkeyp
     tok_a2 = sync_server.add_device_token(sync_db, "dev-a")
     assert client.get("/v1/pull", params={"since": 0, "device": "dev-a"}, headers=h_a).status_code == 401
     assert client.get("/v1/pull", params={"since": 0, "device": "dev-a"}, headers={"Authorization": f"Bearer {tok_a2}"}).status_code == 200
+
+
+def test_two_devices_e2e_encrypted_roundtrip(hippo_env, tmp_path, monkeypatch):
+    from hippocampus import config, projects
+    from hippocampus.storage import associations, fragments as F
+    from hippocampus.sync import client as sync, crypto, server as sync_server
+
+    sync_db = tmp_path / "server" / "sync.db"
+    app = sync_server.create_app(token=TOKEN, db_path=sync_db)
+    test_client = TestClient(app)
+
+    def transport(method, path, body):
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        r = test_client.request(method, path, json=body, headers=headers)
+        if r.status_code >= 400:
+            raise sync.SyncError(f"HTTP {r.status_code}")
+        return r.json()
+
+    e2e_key = crypto.generate_key()
+    a = Device("enc-a", tmp_path, monkeypatch)
+    b = Device("enc-b", tmp_path, monkeypatch)
+    c = Device("enc-c", tmp_path, monkeypatch)
+
+    with a:
+        config.set_setting("sync_e2e_key", e2e_key)
+        projects.save({"secretproj": {"remotes": ["gitlab.com/secret/*"], "paths": [], "aliases": []}})
+        fa = F.create("top secret kafka credential", summary="secret-kafka", tags=["secret-tag"], project="secretproj")
+        fb = F.create("global encrypted rule", summary="enc-rule")
+        associations.strengthen(fa.id, fb.id)
+        # Local collect_ops() remains plaintext for status/local callers.
+        local_ops = sync.collect_ops("")
+        assert any(op["payload"].get("content") == "top secret kafka credential" for op in local_ops)
+
+        out = sync.sync(transport)
+        assert out["ok"] and out["push"]["pushed"] >= 3
+
+    # Verify the server's ops table holds only _e2e ciphertext and zero plaintext secrets.
+    with sync_server._connect(sync_db) as sconn:
+        rows = sconn.execute("SELECT entity, payload FROM ops").fetchall()
+    assert len(rows) >= 3
+    for row in rows:
+        raw_payload = row["payload"]
+        assert "top secret kafka credential" not in raw_payload
+        assert "secret-kafka" not in raw_payload
+        assert "global encrypted rule" not in raw_payload
+        assert "secretproj" not in raw_payload
+        assert '"_e2e": "aes256gcm-v1"' in raw_payload or '"_e2e":"aes256gcm-v1"' in raw_payload
+
+    # Device C without a key (or with wrong key) must fail loudly on pull.
+    with c:
+        with pytest.raises(sync.SyncError, match="decrypt"):
+            sync.pull(transport)
+        config.set_setting("sync_e2e_key", crypto.generate_key())
+        with pytest.raises(sync.SyncError, match="decrypt"):
+            sync.pull(transport)
+
+    # Device B with the shared key decrypts and converges.
+    with b:
+        config.set_setting("sync_e2e_key", e2e_key)
+        out_b = sync.sync(transport)
+        assert out_b["ok"]
+        assert out_b["pull"]["fragments"] == 2
+        assert out_b["pull"]["associations"] == 1
+        assert out_b["pull"]["config"] == 1
+        got = F.get(fa.id)
+        assert got is not None
+        assert got.content == "top secret kafka credential"
+        assert got.project == "secretproj"
+        assert got.tags == ["secret-tag"]
+        assert projects.load()["secretproj"]["remotes"] == ["gitlab.com/secret/*"]
+
+        # Mutate + delete on B and confirm encrypted roundtrip back to A.
+        F.update_fields(fa.id, pinned=True)
+        F.delete(fb.id)
+        sync.sync(transport)
+
+    with a:
+        out_a = sync.sync(transport)
+        assert out_a["pull"]["deleted"] == 1
+        assert F.get(fb.id) is None
+        assert F.get(fa.id).pinned is True

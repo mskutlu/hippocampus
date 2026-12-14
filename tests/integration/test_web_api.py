@@ -257,11 +257,330 @@ def test_security_headers_present(web_client):
 def test_index_html_triage_tab_and_safe_settings(web_client):
     client, _ = web_client
     r = client.get("/")
+    r_css = client.get("/static/app.css")
+    r_js = client.get("/static/app.js")
     assert r.status_code == 200
+    assert r_css.status_code == 200
+    assert r_js.status_code == 200
+
     html = r.text
-    assert "'triage'" in html
+    js = r_js.text
+    assert "/static/app.css" in html
+    assert "/static/app.js" in html
     assert 'type="button"' in html
-    assert "showError(" in html
-    assert "JSON.stringify" in html
-    for unsafe in ('onclick="openFragment', 'onclick="triageAct', 'onclick="saveSetting', 'onclick="togglePin'):
-        assert unsafe not in html
+    assert "onclick=" not in html
+
+    for needle in ("'triage'", "'review'", "'wiki'", "'a2a'", 'type="button"', "showError(", "JSON.stringify"):
+        assert needle in js, f"missing {needle!r} in app.js"
+    assert "onclick=" not in js
+    assert "#graph-canvas" in r_css.text
+
+
+def test_fragments_pagination(web_client):
+    client, token = web_client
+    ids = []
+    for idx in range(3):
+        res = client.post(
+            "/api/fragments",
+            json={"content": f"paginated item {idx}", "summary": f"Item {idx}"},
+            headers=_hdr(token),
+        )
+        assert res.status_code == 200
+        ids.append(res.json()["fragment"]["id"])
+
+    page0 = client.get("/api/fragments?offset=0&limit=1").json()
+    page1 = client.get("/api/fragments?offset=1&limit=1").json()
+    empty = client.get("/api/fragments?offset=5&limit=2").json()
+
+    assert page0["total"] == 3
+    assert page0["offset"] == 0
+    assert page0["limit"] == 1
+    assert page0["count"] == 1
+    assert len(page0["fragments"]) == 1
+
+    assert page1["total"] == 3
+    assert page1["offset"] == 1
+    assert page1["limit"] == 1
+    assert page1["count"] == 1
+    assert page1["fragments"][0]["id"] != page0["fragments"][0]["id"]
+    assert {page0["fragments"][0]["id"], page1["fragments"][0]["id"]}.issubset(set(ids))
+
+    assert empty["total"] == 3
+    assert empty["count"] == 0
+    assert empty["fragments"] == []
+
+
+def test_fragment_patch_and_supersede(web_client):
+    client, token = web_client
+    f1 = client.post(
+        "/api/fragments",
+        json={"content": "old content", "summary": "Old", "tags": ["legacy", "keep"]},
+        headers=_hdr(token),
+    ).json()["fragment"]
+    f2 = client.post(
+        "/api/fragments",
+        json={"content": "replacement content", "summary": "New"},
+        headers=_hdr(token),
+    ).json()["fragment"]
+
+    # Mutation without CSRF token is rejected.
+    assert client.patch(f"/api/fragments/{f1['id']}", json={"summary": "nope"}).status_code == 403
+
+    patched = client.patch(
+        f"/api/fragments/{f1['id']}",
+        json={
+            "summary": "Updated summary",
+            "content": "Updated content",
+            "tags": ["keep", "fresh"],
+            "project": "custom-proj",
+        },
+        headers=_hdr(token),
+    )
+    assert patched.status_code == 200
+    pf = patched.json()["fragment"]
+    assert pf["summary"] == "Updated summary"
+    assert pf["content"] == "Updated content"
+    assert set(pf["tags"]) == {"keep", "fresh"}
+    assert pf["project"] == "custom-proj"
+
+    # Empty tags list clears all tags; null project moves back to global scope.
+    cleared = client.patch(
+        f"/api/fragments/{f1['id']}",
+        json={"tags": [], "project": None},
+        headers=_hdr(token),
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["fragment"]["tags"] == []
+    assert cleared.json()["fragment"]["project"] is None
+
+    assert client.patch(
+        f"/api/fragments/{f1['id']}", json={"content": "   "}, headers=_hdr(token)
+    ).status_code == 422
+    assert client.patch(
+        "/api/fragments/frag_missing", json={"summary": "x"}, headers=_hdr(token)
+    ).status_code == 404
+
+    sup = client.post(
+        f"/api/fragments/{f1['id']}/supersede",
+        json={"replacement_id": f2["id"]},
+        headers=_hdr(token),
+    )
+    assert sup.status_code == 200
+    assert sup.json()["superseded"]["superseded_by"] == f2["id"]
+
+    assert client.post(
+        f"/api/fragments/{f1['id']}/supersede",
+        json={"replacement_id": f2["id"]},
+        headers=_hdr(token),
+    ).status_code == 400
+    assert client.post(
+        f"/api/fragments/{f2['id']}/supersede",
+        json={"replacement_id": "frag_missing"},
+        headers=_hdr(token),
+    ).status_code == 404
+
+
+def test_review_queue_approve_reject_and_radar(web_client):
+    client, token = web_client
+    from hippocampus.embeddings import store as emb_store
+    from hippocampus.storage import fragments as frag_store
+
+    cand_approve = frag_store.create(
+        content="candidate to approve",
+        summary="Approve me",
+        source_type="auto-remembered",
+        tags=["review"],
+    )
+    cand_reject = frag_store.create(
+        content="candidate to reject",
+        summary="Reject me",
+        source_type="auto-remembered",
+        tags=["review"],
+    )
+    assert cand_approve is not None and cand_reject is not None
+
+    listing = client.get("/api/review")
+    assert listing.status_code == 200
+    by_id = {item["id"]: item for item in listing.json()["candidates"]}
+    assert cand_approve.id in by_id and cand_reject.id in by_id
+    assert "review_neighbors" in by_id[cand_approve.id]
+
+    ok = client.post(f"/api/review/{cand_approve.id}/approve", headers=_hdr(token))
+    assert ok.status_code == 200
+    assert ok.json()["approved"] is True
+    assert ok.json()["fragment"]["review_state"] == "approved"
+
+    rej = client.post(f"/api/review/{cand_reject.id}/reject", headers=_hdr(token))
+    assert rej.status_code == 200
+    assert rej.json()["rejected"] is True
+    assert rej.json()["deleted"] is True
+    assert client.get(f"/api/fragments/{cand_reject.id}").status_code == 404
+
+    assert client.post("/api/review/frag_missing/approve", headers=_hdr(token)).status_code == 404
+    assert client.post("/api/review/frag_missing/reject", headers=_hdr(token)).status_code == 404
+
+    # Real maintenance.radar() integration with band contradictions + high_hurt.
+    a = frag_store.create("Use Postgres", summary="use postgres", project="radar-p")
+    b = frag_store.create("Use Redis", summary="use redis", project="radar-p")
+    hurt = frag_store.create("Bad endpoint", summary="bad endpoint", project="radar-p")
+    assert a is not None and b is not None and hurt is not None
+    frag_store.update_fields(hurt.id, hurt_delta=2)
+    emb_store.put_many([
+        (a.id, [1.0, 0.0], "stub"),
+        (b.id, [0.85, 0.5267827], "stub"),
+    ])
+
+    radar_res = client.get("/api/radar?low=0.80&high=0.95&limit=10")
+    assert radar_res.status_code == 200
+    body = radar_res.json()
+    assert body["counts"] == {"contradictions": 1, "high_hurt": 1}
+    assert {body["contradictions"][0]["fragment_a"], body["contradictions"][0]["fragment_b"]} == {a.id, b.id}
+    assert body["high_hurt"][0]["id"] == hurt.id
+    assert client.get("/api/radar?low=0.95&high=0.70").status_code == 422
+
+
+def test_a2a_console_endpoints(web_client, monkeypatch):
+    client, token = web_client
+    from hippocampus.a2a import client as a2a_client, store as a2a_store
+
+    db = a2a_store.db_path()
+    turn = {"msg_id": "msg_1", "sender": "codex@peer"}
+    q_approve = a2a_store.quarantine_add(
+        db,
+        session_key="sess_1",
+        client="pytest",
+        turn=turn,
+        args={"content": "approved quarantined memory", "summary": "Q approve", "tags": ["a2a"]},
+    )
+    q_reject = a2a_store.quarantine_add(
+        db,
+        session_key="sess_1",
+        client="pytest",
+        turn=turn,
+        args={"content": "rejected quarantined memory", "summary": "Q reject"},
+    )
+
+    status = client.get("/api/a2a/status")
+    assert status.status_code == 200
+    data = status.json()
+    assert data["paused"] is False
+    assert {q["id"] for q in data["quarantine"]} == {q_approve, q_reject}
+    assert isinstance(data["policy"], dict)
+    assert isinstance(data["audit"], list)
+    assert isinstance(data["agents"], list)
+
+    assert client.post("/api/a2a/pause", headers=_hdr(token)).json()["paused"] is True
+    assert client.get("/api/a2a/status").json()["paused"] is True
+    assert client.post("/api/a2a/resume", headers=_hdr(token)).json()["paused"] is False
+    assert client.get("/api/a2a/status").json()["paused"] is False
+
+    app_res = client.post(f"/api/a2a/quarantine/{q_approve}/approve", headers=_hdr(token))
+    assert app_res.status_code == 200
+    assert app_res.json()["approved"] is True
+    assert app_res.json()["stored"] is True
+    fid = app_res.json()["fragment"]["id"]
+    assert client.get(f"/api/fragments/{fid}").status_code == 200
+
+    rej_res = client.post(f"/api/a2a/quarantine/{q_reject}/reject", headers=_hdr(token))
+    assert rej_res.status_code == 200
+    assert rej_res.json()["rejected"] is True
+    assert client.get("/api/a2a/status").json()["quarantine"] == []
+    assert client.post(f"/api/a2a/quarantine/{q_reject}/reject", headers=_hdr(token)).status_code == 404
+    assert client.post(f"/api/a2a/quarantine/{q_reject}/approve", headers=_hdr(token)).status_code == 404
+
+    # Hub unreachable while fetching agents must not break /api/a2a/status.
+    def broken_agents(self):
+        raise a2a_store.A2AError(502, "hub down")
+
+    monkeypatch.setattr(a2a_client.Mailbox, "agents", broken_agents)
+    degraded = client.get("/api/a2a/status")
+    assert degraded.status_code == 200
+    assert degraded.json()["agents"] == []
+
+
+def test_wiki_browser_endpoints(web_client):
+    client, token = web_client
+    from hippocampus.mcp import tools
+    from hippocampus.wiki import storage as wiki_storage
+
+    init_out = tools.wiki_init(project="demo-wiki", title="Demo Wiki")
+    proj_id = init_out["project"]["id"]
+    created_page = wiki_storage.upsert_page(
+        proj_id,
+        page_type="concept",
+        title="Caching Strategy",
+        markdown="# Caching Strategy\n\nUse redis for hot keys.",
+        frontmatter={
+            "title": "Caching Strategy",
+            "type": "concept",
+            "status": "current",
+            "sources": [],
+            "tags": ["cache"],
+        },
+        status="current",
+    )
+
+    projs = client.get("/api/wiki/projects")
+    assert projs.status_code == 200
+    assert any(p["project_key"] == "demo-wiki" for p in projs.json()["projects"])
+
+    pages = client.get("/api/wiki/pages?project=demo-wiki")
+    assert pages.status_code == 200
+    assert any(pg["path"] == created_page.path for pg in pages.json()["pages"])
+
+    page_by_path = client.get(f"/api/wiki/page?project=demo-wiki&page={created_page.path}")
+    assert page_by_path.status_code == 200
+    assert "Use redis for hot keys." in page_by_path.json()["page"]["markdown"]
+
+    page_by_id = client.get(f"/api/wiki/page?project=demo-wiki&page={created_page.id}")
+    assert page_by_id.status_code == 200
+    assert page_by_id.json()["page"]["path"] == created_page.path
+
+    assert client.get("/api/wiki/page?project=demo-wiki&page=missing.md").status_code == 404
+    assert client.get("/api/wiki/pages?project=unknown-wiki").status_code == 404
+
+    q = client.post(
+        "/api/wiki/query",
+        json={"question": "redis", "project": "demo-wiki", "limit": 5},
+        headers=_hdr(token),
+    )
+    assert q.status_code == 200
+    assert q.json()["ok"] is True
+    assert q.json()["count"] >= 1
+
+    lint = client.get("/api/wiki/lint?project=demo-wiki")
+    assert lint.status_code == 200
+    assert "issues" in lint.json()
+
+
+def test_working_clients_handoff_and_transcript(web_client):
+    client, token = web_client
+    from hippocampus import config
+    from hippocampus.mcp import tools
+
+    clients_res = client.get("/api/clients")
+    assert clients_res.status_code == 200
+    names = clients_res.json()["clients"]
+    assert {"devin", "claude-code", "codex"}.issubset(set(names))
+
+    assert (
+        client.post(
+            "/api/progress",
+            json={"kind": "goal", "content": "complete phase 4c", "client": "devin"},
+            headers=_hdr(token),
+        ).status_code
+        == 200
+    )
+    config.set_setting("transcript_capture_enabled", True)
+    logged = tools.log_transcript(role="user", content="check transcript viewer", client="devin")
+    assert logged["logged"] is True
+
+    handoff = client.get("/api/handoff?client=devin")
+    assert handoff.status_code == 200
+    assert handoff.json()["exists"] is True
+    assert "complete phase 4c" in handoff.json()["content"]
+
+    transcript = client.get("/api/transcript?client=devin&limit=50")
+    assert transcript.status_code == 200
+    assert transcript.json()["count"] >= 1
+    assert transcript.json()["entries"][0]["content"] == "check transcript viewer"

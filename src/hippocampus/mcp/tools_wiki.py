@@ -152,6 +152,146 @@ def wiki_log(project: str | None = None, limit: int = 20) -> dict[str, Any]:
     }
 
 
+def wiki_get_page(page: str, project: str | None = None) -> dict[str, Any]:
+    """Resolve and return a single wiki page by ID, path, or title."""
+    _ensure_bootstrapped()
+    from hippocampus.wiki import projects, storage
+
+    p, blocked = projects.require_project(project)
+    if blocked:
+        return blocked
+    assert p is not None
+
+    pg = storage.resolve_page(p.id, page)
+    if pg is None:
+        return {
+            "ok": False,
+            "found": False,
+            "reason": "page_not_found",
+            "page_ref": page,
+            "project": p.to_dict(),
+        }
+    source_records = [s.to_dict() for s in storage.sources_by_ids(p.id, pg.sources)]
+    return {
+        "ok": True,
+        "found": True,
+        "project": p.to_dict(),
+        "page": pg.to_dict(),
+        "markdown": pg.markdown,
+        "source_records": source_records,
+    }
+
+
+def wiki_update_page(
+    page: str,
+    markdown: str,
+    title: str | None = None,
+    status: str | None = None,
+    project: str | None = None,
+    materialize: bool = False,
+) -> dict[str, Any]:
+    """Update an existing wiki page's markdown, title, or status."""
+    _ensure_bootstrapped()
+    from hippocampus.wiki import export, index as wiki_index_mod, log as wiki_log_mod, projects, storage
+
+    p, blocked = projects.require_project(project)
+    if blocked:
+        return blocked
+    assert p is not None
+
+    existing = storage.resolve_page(p.id, page)
+    if existing is None:
+        return {
+            "ok": False,
+            "found": False,
+            "reason": "page_not_found",
+            "page_ref": page,
+            "project": p.to_dict(),
+        }
+
+    updated = storage.update_page(
+        p.id,
+        existing.id,
+        markdown=markdown,
+        title=title,
+        status=status,
+    )
+    if updated is None:
+        return {
+            "ok": False,
+            "found": False,
+            "reason": "page_not_found",
+            "page_ref": page,
+            "project": p.to_dict(),
+        }
+
+    storage.append_log(
+        p.id,
+        kind="update",
+        title=updated.title,
+        details=f"Updated `{updated.path}`.",
+        page_id=updated.id,
+    )
+    pages_updated: list[dict[str, Any]] = []
+    if updated.page_type != "index":
+        pages_updated.append(wiki_index_mod.refresh(p).to_dict())
+    if updated.page_type != "log":
+        pages_updated.append(wiki_log_mod.refresh(p).to_dict())
+    written_paths: list[str] = []
+    if materialize:
+        written_paths = export.materialize(p).get("written_paths", [])
+    return {
+        "ok": True,
+        "found": True,
+        "project": p.to_dict(),
+        "page": updated.to_dict(),
+        "pages_updated": pages_updated,
+        "materialized": materialize,
+        "written_paths": written_paths,
+    }
+
+
+def wiki_delete_page(page: str, project: str | None = None) -> dict[str, Any]:
+    """Delete a wiki page by ID, path, or title and refresh index/log."""
+    _ensure_bootstrapped()
+    from hippocampus.wiki import index as wiki_index_mod, log as wiki_log_mod, projects, storage
+
+    p, blocked = projects.require_project(project)
+    if blocked:
+        return blocked
+    assert p is not None
+
+    deleted = storage.delete_page(p.id, page)
+    if deleted is None:
+        return {
+            "ok": False,
+            "found": False,
+            "deleted": False,
+            "reason": "page_not_found",
+            "page_ref": page,
+            "project": p.to_dict(),
+        }
+
+    storage.append_log(
+        p.id,
+        kind="delete",
+        title=deleted.title,
+        details=f"Deleted `{deleted.path}` ({deleted.id}).",
+    )
+    pages_updated: list[dict[str, Any]] = [
+        wiki_index_mod.refresh(p).to_dict(),
+        wiki_log_mod.refresh(p).to_dict(),
+    ]
+    return {
+        "ok": True,
+        "found": True,
+        "deleted": True,
+        "project": p.to_dict(),
+        "page": deleted.to_dict(),
+        "pages_updated": pages_updated,
+    }
+
+
 def _append_session_summary_to_wiki(
     session_id: str,
     client_name: str,

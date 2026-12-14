@@ -25,7 +25,13 @@ from hippocampus import config, projects
 from hippocampus.dynamics import outcomes
 from hippocampus.storage import fragments as frag_store
 from hippocampus.storage.db import get_conn, get_ro_conn
-from hippocampus.sync import merge
+from hippocampus.sync import crypto, merge
+
+try:
+    from cryptography.exceptions import InvalidTag
+except ImportError:  # pragma: no cover
+    class InvalidTag(Exception):  # type: ignore[no-redef]
+        pass
 
 log = logging.getLogger("hippocampus.sync.client")
 
@@ -420,16 +426,34 @@ def apply_ops(ops: list[dict[str, Any]]) -> dict[str, int]:
 
 # --- push / pull -------------------------------------------------------------
 
+def _configured_e2e_key() -> str | None:
+    raw = config.get_setting("sync_e2e_key")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return None
+
+
 def push(transport: Transport | None = None) -> dict[str, Any]:
     transport = transport or configured_transport()
     dev = device_id()
     since = get_state("last_push_watermark") or ""
     ops = collect_ops(since)
+    e2e_key = _configured_e2e_key()
     sent = 0
     high = since
     for i in range(0, len(ops), BATCH):
         batch = ops[i:i + BATCH]
-        transport("POST", "/v1/push", {"device": dev, "ops": batch})
+        if e2e_key:
+            try:
+                wire_batch = [
+                    {**op, "payload": crypto.encrypt_payload(op["payload"], e2e_key)}
+                    for op in batch
+                ]
+            except ValueError as exc:
+                raise SyncError(f"failed to encrypt sync batch: {exc}") from exc
+        else:
+            wire_batch = batch
+        transport("POST", "/v1/push", {"device": dev, "ops": wire_batch})
         sent += len(batch)
         high = max([high, *(op["updated_at"] or "" for op in batch)])
     if sent:
@@ -441,6 +465,7 @@ def pull(transport: Transport | None = None) -> dict[str, Any]:
     transport = transport or configured_transport()
     dev = device_id()
     since = int(get_state("last_pull_seq") or 0)
+    e2e_key = _configured_e2e_key()
     totals = {"fragments": 0, "deleted": 0, "associations": 0, "config": 0, "skipped": 0}
     received = 0
     while True:
@@ -452,7 +477,20 @@ def pull(transport: Transport | None = None) -> dict[str, Any]:
                 since = next_seq
                 set_state("last_pull_seq", str(since))
             break
-        stats = apply_ops(ops)
+        decrypted_ops: list[dict[str, Any]] = []
+        for op in ops:
+            payload = op.get("payload")
+            if isinstance(payload, dict) and "_e2e" in payload:
+                try:
+                    plain_payload = crypto.decrypt_payload(payload, e2e_key)
+                except (ValueError, InvalidTag) as exc:
+                    raise SyncError(
+                        f"failed to decrypt sync op {op.get('entity')}:{op.get('entity_id')}: {exc}"
+                    ) from exc
+                decrypted_ops.append({**op, "payload": plain_payload})
+            else:
+                decrypted_ops.append(op)
+        stats = apply_ops(decrypted_ops)
         for k in totals:
             totals[k] += stats.get(k, 0)
         received += len(ops)

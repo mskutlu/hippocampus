@@ -13,21 +13,38 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from mcp.server import Server
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.stdio import stdio_server
-from mcp.types import InitializedNotification, Tool, ToolAnnotations
+from mcp.types import (
+    GetPromptResult,
+    InitializedNotification,
+    Prompt,
+    PromptArgument,
+    PromptMessage,
+    Resource,
+    ResourceTemplate,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 
 from hippocampus import config
 from hippocampus import a2a as A2A_PKG
 from hippocampus.a2a import channel, pi as A2A_PI, tools as A2A
 from hippocampus.mcp import tools as T
+from hippocampus.services import memory as memory_svc
+from hippocampus.storage import fragments as frag_store
 from hippocampus.wiki import storage as W_STORAGE
 
 # ---------------------------------------------------------------------------
@@ -464,6 +481,49 @@ TOOL_SPECS: list[Tool] = [
         annotations=_READ_ONLY,
     ),
     Tool(
+        name="wiki_get_page",
+        description="Fetch a DB-backed wiki page by ID, path, or title.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "page": {"type": "string", "description": "Page ID, path, or title"},
+                "project": {"type": "string"},
+            },
+            "required": ["page"],
+        },
+        annotations=_READ_ONLY,
+    ),
+    Tool(
+        name="wiki_update_page",
+        description="Update a DB-backed wiki page's markdown content, title, or status.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "page": {"type": "string", "description": "Page ID, path, or title"},
+                "markdown": {"type": "string"},
+                "title": {"type": "string"},
+                "status": {"type": "string"},
+                "project": {"type": "string"},
+                "materialize": {"type": "boolean", "default": False},
+            },
+            "required": ["page", "markdown"],
+        },
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+    ),
+    Tool(
+        name="wiki_delete_page",
+        description="Delete a DB-backed wiki page by ID, path, or title.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "page": {"type": "string", "description": "Page ID, path, or title"},
+                "project": {"type": "string"},
+            },
+            "required": ["page"],
+        },
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True),
+    ),
+    Tool(
         name="send_message",
         description=(
             "Send a message to another agent (A2A). `to` is `client@device` or "
@@ -552,6 +612,9 @@ TOOL_DISPATCH = {
     "wiki_file_answer": T.wiki_file_answer,
     "wiki_index": T.wiki_index,
     "wiki_log": T.wiki_log,
+    "wiki_get_page": T.wiki_get_page,
+    "wiki_update_page": T.wiki_update_page,
+    "wiki_delete_page": T.wiki_delete_page,
     "send_message": A2A.send_message,
     "inbox": A2A.inbox,
     "reply": A2A.reply,
@@ -628,6 +691,191 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> dict[str, An
     except Exception:
         log.exception("tool failed: %s", name)
         raise
+
+
+_WIKI_INDEX_URI_RE = re.compile(r"^hippocampus://wiki/([^/]+)/index$")
+
+
+def _render_top_fragments_markdown(data: dict[str, Any]) -> str:
+    frags = data.get("fragments") or []
+    if not frags:
+        return "# Top Long-Term Fragments\n\n_(no fragments yet)_\n"
+    lines = ["# Top Long-Term Fragments", ""]
+    for f in frags:
+        tags = ", ".join(f.get("tags") or [])
+        tag_str = f" [{tags}]" if tags else ""
+        pin_str = " (pinned)" if f.get("pinned") else ""
+        summary = (f.get("summary") or (f.get("content") or "").splitlines()[0][:120]).strip()
+        lines.append(f"- `{f['id']}` (conf={float(f['confidence']):.2f}){pin_str}{tag_str} — {summary}")
+        content = (f.get("content") or "").strip()
+        if content and content != summary:
+            lines.append(f"  {content}")
+    return "\n".join(lines) + "\n"
+
+
+def _parse_prompt_limit(arguments: dict[str, Any] | None, default: int = 20) -> int:
+    if not arguments or "limit" not in arguments or arguments["limit"] in (None, ""):
+        return default
+    try:
+        value = int(arguments["limit"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid limit argument: {arguments['limit']!r}") from exc
+    if value < 1:
+        raise ValueError("limit must be >= 1")
+    return min(value, 200)
+
+
+@server.list_resources()
+async def handle_list_resources() -> list[Resource]:
+    """Advertise native MCP resources exposed by Hippocampus."""
+    return [
+        Resource(
+            uri="hippocampus://handoff/current",
+            name="Current Session Handoff",
+            description="Current or most recent session handoff markdown document.",
+            mimeType="text/markdown",
+        ),
+        Resource(
+            uri="hippocampus://top-fragments",
+            name="Top Long-Term Fragments",
+            description="Highest-ranked approved long-term memory fragments.",
+            mimeType="text/markdown",
+        ),
+        Resource(
+            uri="hippocampus://stats",
+            name="Memory Statistics",
+            description="High-level fragment, feedback, and configuration statistics.",
+            mimeType="application/json",
+        ),
+    ]
+
+
+@server.list_resource_templates()
+async def handle_list_resource_templates() -> list[ResourceTemplate]:
+    """Advertise parameterized MCP resource templates."""
+    return [
+        ResourceTemplate(
+            uriTemplate="hippocampus://wiki/{project}/index",
+            name="Project Wiki Index",
+            description="Rendered markdown index for an initialized project wiki.",
+            mimeType="text/markdown",
+        ),
+    ]
+
+
+@server.read_resource()
+async def handle_read_resource(uri: Any) -> list[ReadResourceContents]:
+    """Read a Hippocampus MCP resource by URI."""
+    raw_uri = str(uri)
+    if raw_uri == "hippocampus://handoff/current":
+        data = T.get_handoff()
+        content = data.get("content") or "_(no active session handoff yet)_"
+        return [ReadResourceContents(content=content, mime_type="text/markdown")]
+    if raw_uri == "hippocampus://top-fragments":
+        md = _render_top_fragments_markdown(T.top_fragments())
+        return [ReadResourceContents(content=md, mime_type="text/markdown")]
+    if raw_uri == "hippocampus://stats":
+        payload = json.dumps(T.get_stats(), indent=2, ensure_ascii=False)
+        return [ReadResourceContents(content=payload, mime_type="application/json")]
+    m = _WIKI_INDEX_URI_RE.match(raw_uri)
+    if m:
+        project_key = unquote(m.group(1))
+        res = T.wiki_index(project=project_key)
+        if not res.get("ok"):
+            raise ValueError(f"wiki not initialized for project: {project_key}")
+        return [ReadResourceContents(content=res.get("markdown", ""), mime_type="text/markdown")]
+    raise ValueError(f"unknown resource URI: {raw_uri}")
+
+
+@server.list_prompts()
+async def handle_list_prompts() -> list[Prompt]:
+    """Advertise MCP prompts for memory dreaming and candidate review triage."""
+    return [
+        Prompt(
+            name="dream",
+            description="Prompt for the dreaming agent to distill raw candidate fragments into durable facts.",
+            arguments=[
+                PromptArgument(
+                    name="limit",
+                    description="Maximum number of candidate fragments to process (default: 20).",
+                    required=False,
+                )
+            ],
+        ),
+        Prompt(
+            name="review-triage",
+            description="Triage pending candidate fragments alongside similar approved/dream neighbors.",
+            arguments=[
+                PromptArgument(
+                    name="limit",
+                    description="Maximum number of candidate fragments to list (default: 20).",
+                    required=False,
+                )
+            ],
+        ),
+    ]
+
+
+@server.get_prompt()
+async def handle_get_prompt(name: str, arguments: dict[str, Any] | None = None) -> GetPromptResult:
+    """Render the requested MCP prompt."""
+    T._ensure_bootstrapped()
+    limit = _parse_prompt_limit(arguments, default=20)
+    if name == "dream":
+        from hippocampus import dream as dream_mod
+
+        return GetPromptResult(
+            description="Hippocampus dreaming agent instructions",
+            messages=[
+                PromptMessage(
+                    role="user",
+                    content=TextContent(type="text", text=dream_mod.render(limit)),
+                )
+            ],
+        )
+    if name == "review-triage":
+        candidates = frag_store.list_candidates(limit=limit)
+        pools: dict[str | None, set[str]] = {}
+        items: list[dict[str, Any]] = []
+        for f in candidates:
+            if f.project not in pools:
+                pools[f.project] = frag_store.curated_ids(f.project)
+            items.append(
+                {
+                    "id": f.id,
+                    "source_type": f.source_type,
+                    "source_ref": f.source_ref,
+                    "project": f.project,
+                    "created_at": f.created_at,
+                    "summary": f.summary,
+                    "content": f.content,
+                    "tags": f.tags,
+                    "neighbors": memory_svc.similar_fragments(
+                        f,
+                        limit=5,
+                        threshold=0.7,
+                        allowed_ids=pools[f.project],
+                        detail=True,
+                    ),
+                }
+            )
+        text = (
+            "Review the pending candidate fragments below and decide for each whether to "
+            "approve (`hippo review approve <id>`), supersede an existing fragment, or reject "
+            "(`hippo review reject <id>`).\n\n"
+            f"Candidates ({len(items)}):\n\n"
+            f"```json\n{json.dumps(items, indent=2, ensure_ascii=False)}\n```"
+        )
+        return GetPromptResult(
+            description=f"Candidate fragment triage batch ({len(items)} items)",
+            messages=[
+                PromptMessage(
+                    role="user",
+                    content=TextContent(type="text", text=text),
+                )
+            ],
+        )
+    raise ValueError(f"unknown prompt: {name}")
 
 
 def _push_after_initialized(write_stream: Any) -> None:

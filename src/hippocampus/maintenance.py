@@ -510,3 +510,49 @@ def doctor_fix() -> dict[str, Any]:
         "reindex": reindex_res,
         "inject": inject_res,
     }
+
+
+def radar(*, low: float = 0.80, high: float = 0.95, limit: int = 25) -> dict[str, Any]:
+    """Return potential contradiction pairs and high-hurt potentially stale fragments."""
+    try:
+        from hippocampus.embeddings import dedup
+
+        contradictions = dedup.find_contradiction_candidates(low=low, high=high, limit=limit)
+    except Exception:
+        contradictions = []
+
+    capped = max(0, int(limit))
+    with get_ro_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, summary, project, confidence, helped_count, hurt_count, accessed, review_state
+            FROM fragments
+            WHERE superseded_by IS NULL
+              AND (hurt_count >= 2 OR (hurt_count > 0 AND hurt_count > helped_count))
+            ORDER BY hurt_count DESC, confidence ASC
+            LIMIT ?
+            """,
+            (capped,),
+        ).fetchall()
+
+    high_hurt = [
+        {
+            "id": r["id"],
+            "summary": r["summary"] or "",
+            "project": r["project"],
+            "confidence": round(float(r["confidence"]), 6),
+            "helped_count": int(r["helped_count"]),
+            "hurt_count": int(r["hurt_count"]),
+            "accessed": int(r["accessed"]),
+            "review_state": r["review_state"],
+        }
+        for r in rows
+    ]
+    return {
+        "contradictions": contradictions,
+        "high_hurt": high_hurt,
+        "counts": {
+            "contradictions": len(contradictions),
+            "high_hurt": len(high_hurt),
+        },
+    }

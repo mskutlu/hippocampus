@@ -151,6 +151,79 @@ def wiki_log_cmd(project: Optional[str], tail: int, render_only: bool) -> None:
     _echo_json(out)
 
 
+@wiki_group.command("get")
+@click.argument("page")
+@click.option("--project", "-p", default=None)
+def wiki_get_cmd(page: str, project: Optional[str]) -> None:
+    """Get a wiki page by ID, path, or title."""
+    _bootstrap()
+    from hippocampus.mcp import tools
+
+    _echo_json(tools.wiki_get_page(page=page, project=project))
+
+
+@wiki_group.command("update")
+@click.argument("page")
+@click.option("--content", "-c", default=None, help="Updated page markdown")
+@click.option("--stdin", "read_stdin", is_flag=True, help="Read updated markdown from stdin")
+@click.option("--title", default=None, help="Updated page title")
+@click.option("--status", default=None, help="Updated page status")
+@click.option("--project", "-p", default=None)
+@click.option("--materialize", is_flag=True)
+def wiki_update_cmd(
+    page: str,
+    content: Optional[str],
+    read_stdin: bool,
+    title: Optional[str],
+    status: Optional[str],
+    project: Optional[str],
+    materialize: bool,
+) -> None:
+    """Update an existing wiki page's markdown, title, or status."""
+    _bootstrap()
+    if read_stdin or content is None:
+        content = sys.stdin.read()
+    from hippocampus.mcp import tools
+
+    out = tools.wiki_update_page(
+        page=page,
+        markdown=content or "",
+        title=title,
+        status=status,
+        project=project,
+        materialize=materialize,
+    )
+    _echo_json(out)
+
+
+@wiki_group.command("delete")
+@click.argument("page")
+@click.option("--project", "-p", default=None)
+def wiki_delete_cmd(page: str, project: Optional[str]) -> None:
+    """Delete a wiki page by ID, path, or title."""
+    _bootstrap()
+    from hippocampus.mcp import tools
+
+    _echo_json(tools.wiki_delete_page(page=page, project=project))
+
+
+@wiki_group.command("sync-fragments")
+@click.option("--project", "-p", default=None)
+@click.option(
+    "--direction",
+    type=click.Choice(["wiki-to-fragments", "fragments-to-wiki"]),
+    default="wiki-to-fragments",
+    show_default=True,
+)
+@click.option("--dry-run", is_flag=True)
+def wiki_sync_fragments_cmd(project: Optional[str], direction: str, dry_run: bool) -> None:
+    """Sync curated wiki pages with approved memory fragments."""
+    _bootstrap()
+    from hippocampus.wiki import bridge
+
+    _echo_json(bridge.sync_fragments(project=project, direction=direction, dry_run=dry_run))
+
+
 def register(cli: click.Group) -> None:
     """Register wiki commands on the root CLI group."""
     cli.add_command(wiki_group)

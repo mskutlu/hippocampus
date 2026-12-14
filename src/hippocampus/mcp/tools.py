@@ -43,8 +43,10 @@ from hippocampus.mcp.tools_wiki import (
     _looks_like_lesson,
     _render_session_log_details,
     _unique,
+    wiki_delete_page,
     wiki_export,
     wiki_file_answer,
+    wiki_get_page,
     wiki_index,
     wiki_ingest,
     wiki_init,
@@ -52,6 +54,7 @@ from hippocampus.mcp.tools_wiki import (
     wiki_log,
     wiki_query,
     wiki_status,
+    wiki_update_page,
 )
 from hippocampus.mcp.tools_working import (
     _DISTILL_SECTIONS,
@@ -142,8 +145,10 @@ __all__ = [
     "transcript_store",
     "undo_last_entry",
     "unpin",
+    "wiki_delete_page",
     "wiki_export",
     "wiki_file_answer",
+    "wiki_get_page",
     "wiki_index",
     "wiki_ingest",
     "wiki_init",
@@ -151,4 +156,5 @@ __all__ = [
     "wiki_log",
     "wiki_query",
     "wiki_status",
+    "wiki_update_page",
 ]

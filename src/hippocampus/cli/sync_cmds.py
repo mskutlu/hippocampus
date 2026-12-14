@@ -51,6 +51,14 @@ def sync_token_cmd(show: bool) -> None:
     click.echo(sync_server.generate_token())
 
 
+@sync_group.command("keygen")
+def sync_keygen_cmd() -> None:
+    """Generate a new 256-bit client-side E2E sync encryption key."""
+    from hippocampus.sync import crypto
+
+    click.echo(crypto.generate_key())
+
+
 @sync_group.command("serve")
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=7879, show_default=True)

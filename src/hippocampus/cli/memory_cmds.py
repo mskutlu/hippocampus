@@ -274,11 +274,30 @@ def review_rejected_cmd(restore: Optional[str]) -> None:
 
 @click.command("dream")
 @click.option("--limit", type=click.IntRange(min=1), default=20, show_default=True, help="Candidates per batch")
-def dream_cmd(limit: int) -> None:
+@click.option("--include-radar", is_flag=True, help="Append contradiction & staleness radar findings")
+def dream_cmd(limit: int, include_radar: bool) -> None:
     """Print the dreaming agent prompt: HIPPOCAMPUS_DISABLE=1 claude -p "$(hippo dream)"."""
     from hippocampus import dream
 
-    click.echo(dream.render(limit))
+    radar_data = None
+    if include_radar:
+        _bootstrap()
+        from hippocampus import maintenance
+
+        radar_data = maintenance.radar()
+    click.echo(dream.render(limit, include_radar=include_radar, radar_data=radar_data))
+
+
+@click.command("radar")
+@click.option("--low", type=float, default=0.80, show_default=True, help="Lower cosine bound for contradiction band")
+@click.option("--high", type=float, default=0.95, show_default=True, help="Upper cosine bound (exclusive)")
+@click.option("--limit", type=int, default=25, show_default=True, help="Max items per section")
+def radar_cmd(low: float, high: float, limit: int) -> None:
+    """Report potential contradiction pairs and high-hurt stale fragments."""
+    _bootstrap()
+    from hippocampus import maintenance
+
+    _echo_json(maintenance.radar(low=low, high=high, limit=limit))
 
 
 @click.command("dedup")
@@ -425,6 +444,7 @@ def register(cli: click.Group) -> None:
         top_cmd,
         review_group,
         dream_cmd,
+        radar_cmd,
         dedup_cmd,
         observe_cmd,
         tags_group,

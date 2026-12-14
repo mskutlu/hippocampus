@@ -8,6 +8,7 @@ candidates for merging via `hippo dedup --merge a b`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from hippocampus import config, embeddings
 from hippocampus.embeddings import search as semantic_search
@@ -23,18 +24,24 @@ class DuplicatePair:
     score: float         # cosine similarity in [0, 1]
 
 
-def _make_pair(fid_a: str, fid_b: str, score: float, live: dict[str, frag_store.Fragment]) -> DuplicatePair:
-    if live[fid_a].confidence >= live[fid_b].confidence:
-        return DuplicatePair(keeper=fid_a, loser=fid_b, score=score)
-    return DuplicatePair(keeper=fid_b, loser=fid_a, score=score)
+def _make_pair(frag_a: frag_store.Fragment, frag_b: frag_store.Fragment, score: float) -> DuplicatePair:
+    if frag_a.confidence >= frag_b.confidence:
+        return DuplicatePair(keeper=frag_a.id, loser=frag_b.id, score=score)
+    return DuplicatePair(keeper=frag_b.id, loser=frag_a.id, score=score)
 
 
-def find_duplicates(*, threshold: float | None = None, limit: int | None = None) -> list[DuplicatePair]:
-    """Pairwise-scan stored embeddings per (model, project) and return pairs above threshold."""
-    thr = float(threshold if threshold is not None else config.get_setting("dedup_cosine_threshold") or 0.95)
+def _scan_pairs(
+    min_score: float,
+    max_score: float | None = None,
+    limit: int | None = None,
+) -> list[tuple[frag_store.Fragment, frag_store.Fragment, float]]:
+    """Pairwise-scan stored embeddings per (model, project) in ``[min_score, max_score)``."""
+    if max_score is not None and min_score >= max_score:
+        return []
+    if limit is not None and limit <= 0:
+        return []
 
-    pairs: list[DuplicatePair] = []
-    # Hydrate live fragments once so we can pick keepers in O(n)
+    # Hydrate live fragments once so we can resolve project and metadata in O(n)
     live = {f.id: f for f in frag_store.list_all(limit=10_000_000) if not f.superseded_by}
     provider = embeddings.load_provider()
     target_model = provider.model if provider is not None else None
@@ -50,6 +57,7 @@ def find_duplicates(*, threshold: float | None = None, limit: int | None = None)
     except ImportError:
         np = None  # type: ignore[assignment]
 
+    matches: list[tuple[frag_store.Fragment, frag_store.Fragment, float]] = []
     for items in groups.values():
         if len(items) < 2:
             continue
@@ -59,9 +67,12 @@ def find_duplicates(*, threshold: float | None = None, limit: int | None = None)
             norms[norms == 0] = 1.0
             mat = mat / norms
             sim = mat @ mat.T
-            ii, jj = np.where(np.triu(sim >= thr, k=1))
+            mask = sim >= min_score
+            if max_score is not None:
+                mask = mask & (sim < max_score)
+            ii, jj = np.where(np.triu(mask, k=1))
             for i, j in zip(ii.tolist(), jj.tolist()):
-                pairs.append(_make_pair(items[i][0], items[j][0], float(sim[i, j]), live))
+                matches.append((live[items[i][0]], live[items[j][0]], float(sim[i, j])))
         else:
             m = len(items)
             for i in range(m):
@@ -69,13 +80,39 @@ def find_duplicates(*, threshold: float | None = None, limit: int | None = None)
                 for j in range(i + 1, m):
                     fid_b, vec_b = items[j]
                     score = semantic_search.cosine(vec_a, vec_b)
-                    if score >= thr:
-                        pairs.append(_make_pair(fid_a, fid_b, score, live))
+                    if score >= min_score and (max_score is None or score < max_score):
+                        matches.append((live[fid_a], live[fid_b], score))
 
-    pairs.sort(key=lambda p: -p.score)
-    if limit and limit > 0:
-        pairs = pairs[:limit]
-    return pairs
+    matches.sort(key=lambda t: -t[2])
+    if limit is not None and limit > 0:
+        matches = matches[:limit]
+    return matches
+
+
+def find_duplicates(*, threshold: float | None = None, limit: int | None = None) -> list[DuplicatePair]:
+    """Pairwise-scan stored embeddings per (model, project) and return pairs above threshold."""
+    thr = float(threshold if threshold is not None else config.get_setting("dedup_cosine_threshold") or 0.95)
+    return [_make_pair(fa, fb, score) for fa, fb, score in _scan_pairs(thr, limit=limit)]
+
+
+def find_contradiction_candidates(
+    *,
+    low: float = 0.80,
+    high: float = 0.95,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return same-project live fragment pairs with cosine similarity in ``[low, high)``."""
+    return [
+        {
+            "fragment_a": fa.id,
+            "fragment_b": fb.id,
+            "summary_a": fa.summary,
+            "summary_b": fb.summary,
+            "project": fa.project,
+            "score": round(score, 4),
+        }
+        for fa, fb, score in _scan_pairs(min_score=low, max_score=high, limit=limit)
+    ]
 
 
 def merge(keeper_id: str, loser_id: str) -> dict | None:
